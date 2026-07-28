@@ -1,0 +1,261 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<thing:thing-descriptions bindingId="musicassistant"
+	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+	xmlns:thing="https://openhab.org/schemas/thing-description/v1.0.0"
+	xsi:schemaLocation="https://openhab.org/schemas/thing-description/v1.0.0 https://openhab.org/schemas/thing-description-1.0.0.xsd">
+
+	<bridge-type id="server">
+		<label>Music Assistant Server</label>
+		<description>A Music Assistant server instance</description>
+
+		<category>NetworkAppliance</category>
+
+		<channels>
+			<channel id="status" typeId="serverStatus"/>
+			<channel id="version" typeId="serverVersion"/>
+			<channel id="playerCount" typeId="playerCount"/>
+			<channel id="apiRequest" typeId="apiRequest"/>
+			<channel id="apiResponse" typeId="apiResponse"/>
+		</channels>
+
+		<representation-property>hostname</representation-property>
+
+		<config-description>
+			<parameter name="hostname" type="text" required="true">
+				<context>network-address</context>
+				<label>Hostname</label>
+				<description>Hostname or IP address of the Music Assistant server</description>
+			</parameter>
+			<parameter name="port" type="integer" min="1" max="65535">
+				<label>Port</label>
+				<description>Port of the Music Assistant server</description>
+				<default>8095</default>
+			</parameter>
+			<parameter name="token" type="text" required="true">
+				<context>password</context>
+				<label>Access Token</label>
+				<description>Long-lived access token generated in Music Assistant settings</description>
+			</parameter>
+		</config-description>
+	</bridge-type>
+
+	<thing-type id="player">
+		<supported-bridge-type-refs>
+			<bridge-type-ref id="server"/>
+		</supported-bridge-type-refs>
+
+		<label>Music Assistant Player</label>
+		<description>A player managed by Music Assistant</description>
+
+		<channels>
+			<channel id="power" typeId="system.power"/>
+			<channel id="volume" typeId="system.volume"/>
+			<channel id="mute" typeId="system.mute"/>
+			<channel id="control" typeId="system.media-control"/>
+			<channel id="stop" typeId="stop"/>
+			<channel id="state" typeId="playerState"/>
+			<channel id="currentTitle" typeId="system.media-title"/>
+			<channel id="currentArtist" typeId="system.media-artist"/>
+			<channel id="currentAlbum" typeId="currentAlbum"/>
+			<channel id="currentImage" typeId="currentImage"/>
+			<channel id="albumArt" typeId="albumArt"/>
+			<channel id="duration" typeId="mediaDuration"/>
+			<channel id="elapsed" typeId="mediaElapsed"/>
+			<channel id="seek" typeId="mediaSeek"/>
+			<channel id="shuffle" typeId="mediaShuffle"/>
+			<channel id="repeat" typeId="mediaRepeat"/>
+			<channel id="nextTrackTitle" typeId="nextTrackTitle"/>
+			<channel id="nextTrackArtist" typeId="nextTrackArtist"/>
+			<channel id="nextTrackAlbum" typeId="nextTrackAlbum"/>
+			<channel id="previousTrackTitle" typeId="previousTrackTitle"/>
+			<channel id="previousTrackArtist" typeId="previousTrackArtist"/>
+			<channel id="previousTrackAlbum" typeId="previousTrackAlbum"/>
+			<channel id="playlist" typeId="mediaPlaylist"/>
+		</channels>
+
+		<representation-property>playerId</representation-property>
+
+		<config-description>
+			<parameter name="playerId" type="text" required="true">
+				<label>Player ID</label>
+				<description>Player ID as assigned by Music Assistant</description>
+			</parameter>
+		</config-description>
+	</thing-type>
+
+	<channel-type id="serverStatus">
+		<item-type>String</item-type>
+		<label>Server Status</label>
+		<description>Current status of the Music Assistant server</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="serverVersion">
+		<item-type>String</item-type>
+		<label>Server Version</label>
+		<description>Version of the Music Assistant server</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="playerCount">
+		<item-type>Number</item-type>
+		<label>Player Count</label>
+		<description>Number of players managed by this server</description>
+		<state readOnly="true" pattern="%d"/>
+	</channel-type>
+
+	<channel-type id="apiRequest" advanced="true">
+		<item-type>String</item-type>
+		<label>API Request</label>
+		<description>Send an arbitrary raw JSON command to the Music Assistant WebSocket API (e.g.
+			{"command": "players/all"}).
+			If the JSON has no "message_id" field, one is generated
+			automatically. The server's response is posted to the API
+			Response channel.</description>
+	</channel-type>
+
+	<channel-type id="apiResponse" advanced="true">
+		<item-type>String</item-type>
+		<label>API Response</label>
+		<description>Raw JSON response received for a command previously sent via the API Request
+			channel. Only responses to
+			commands sent through that channel are posted here. If a
+			request could not be sent at all (e.g. not connected, invalid
+			JSON), a synthesized
+			error response with error_code -1 is posted instead of waiting for a reply that will
+			never arrive.</description>
+		<state readOnly="true"/>
+	</channel-type>
+
+	<channel-type id="stop">
+		<item-type>Switch</item-type>
+		<label>Stop</label>
+		<description>Fully stops playback and releases the audio stream, letting the player return to
+			whatever it was doing
+			before Music Assistant started streaming to it (relevant for protocols
+			such as AirPlay). This is different from pause,
+			which keeps the stream ready for instant
+			resume. Send ON to trigger a stop; use the control channel for
+			play/pause/next/previous.
+		</description>
+		<autoUpdatePolicy>veto</autoUpdatePolicy>
+	</channel-type>
+
+	<channel-type id="playerState">
+		<item-type>String</item-type>
+		<label>Playback State</label>
+		<description>Current playback state (idle/paused/playing)</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="currentAlbum">
+		<item-type>String</item-type>
+		<label>Current Album</label>
+		<description>Album of the currently playing track</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="currentImage">
+		<item-type>String</item-type>
+		<label>Current Image URL</label>
+		<description>URL of the artwork for the currently playing track</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="albumArt">
+		<item-type>Image</item-type>
+		<label>Album Art</label>
+		<description>Album artwork image for the currently playing track</description>
+		<state readOnly="true"/>
+	</channel-type>
+
+	<channel-type id="mediaDuration">
+		<item-type>Number:Time</item-type>
+		<label>Track Duration</label>
+		<description>Duration of the currently playing track</description>
+		<state readOnly="true" pattern="%1$tT"/>
+	</channel-type>
+
+	<channel-type id="mediaElapsed">
+		<item-type>Number:Time</item-type>
+		<label>Elapsed Time</label>
+		<description>Elapsed playback time of the current track</description>
+		<state readOnly="true" pattern="%1$tT"/>
+	</channel-type>
+
+	<channel-type id="mediaSeek">
+		<item-type>Number:Time</item-type>
+		<label>Seek Position</label>
+		<description>Seek to a position (in seconds) within the currently playing track</description>
+		<state pattern="%.0f s"/>
+	</channel-type>
+
+	<channel-type id="mediaShuffle">
+		<item-type>Switch</item-type>
+		<label>Shuffle</label>
+		<description>Shuffle playback mode</description>
+	</channel-type>
+
+	<channel-type id="mediaRepeat">
+		<item-type>String</item-type>
+		<label>Repeat Mode</label>
+		<description>Repeat mode (off/one/all)</description>
+		<command>
+			<options>
+				<option value="off">Off</option>
+				<option value="one">One</option>
+				<option value="all">All</option>
+			</options>
+		</command>
+	</channel-type>
+
+	<channel-type id="nextTrackTitle">
+		<item-type>String</item-type>
+		<label>Next Track Title</label>
+		<description>Title of the next track in the queue</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="nextTrackArtist">
+		<item-type>String</item-type>
+		<label>Next Track Artist</label>
+		<description>Artist of the next track in the queue</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="nextTrackAlbum">
+		<item-type>String</item-type>
+		<label>Next Track Album</label>
+		<description>Album of the next track in the queue</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="previousTrackTitle">
+		<item-type>String</item-type>
+		<label>Previous Track Title</label>
+		<description>Title of the track that played immediately before the current one</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="previousTrackArtist">
+		<item-type>String</item-type>
+		<label>Previous Track Artist</label>
+		<description>Artist of the track that played immediately before the current one</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="previousTrackAlbum">
+		<item-type>String</item-type>
+		<label>Previous Track Album</label>
+		<description>Album of the track that played immediately before the current one</description>
+		<state readOnly="true" pattern="%s"/>
+	</channel-type>
+
+	<channel-type id="mediaPlaylist" advanced="true">
+		<item-type>String</item-type>
+		<label>Play Playlist</label>
+		<description>Play a playlist by name (searched against your library) or by URI (e.g. library://playlist/1,
+			spotify://playlist/abc)</description>
+	</channel-type>
+
+</thing:thing-descriptions>

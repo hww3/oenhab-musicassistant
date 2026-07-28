@@ -1,0 +1,1 @@
+{"message_id":"players-all-msg-id","result":[{"player_id":"test-player-id","name":"Test Player","available":true,"enabled":true,"powered":true,"playback_state":"idle","volume_level":50,"volume_muted":false,"elapsed_time":0.0,"current_media":null,"provider":"squeezelite","type":"player","device_info":{"model":"SqueezeLite","manufacturer":"Open Source"}}]}
