@@ -21,7 +21,10 @@ import org.eclipse.jdt.annotation.Nullable;
 import org.openhab.binding.musicassistant.internal.handler.MusicAssistantBridgeHandler;
 import org.openhab.binding.musicassistant.internal.handler.MusicAssistantPlayerHandler;
 import org.openhab.binding.musicassistant.internal.provider.MusicAssistantDynamicStateDescriptionProvider;
+import org.openhab.core.audio.AudioHTTPServer;
 import org.openhab.core.io.net.http.WebSocketFactory;
+import org.openhab.core.net.HttpServiceUtil;
+import org.openhab.core.net.NetworkAddressService;
 import org.openhab.core.thing.Bridge;
 import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingTypeUID;
@@ -31,6 +34,8 @@ import org.openhab.core.thing.binding.ThingHandlerFactory;
 import org.osgi.service.component.annotations.Activate;
 import org.osgi.service.component.annotations.Component;
 import org.osgi.service.component.annotations.Reference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * The {@link MusicAssistantHandlerFactory} is responsible for creating things and thing
@@ -46,12 +51,19 @@ public class MusicAssistantHandlerFactory extends BaseThingHandlerFactory {
 
     private final WebSocketFactory webSocketFactory;
     private final MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider;
+    private final AudioHTTPServer audioHTTPServer;
+    private final NetworkAddressService networkAddressService;
+    private final Logger logger = LoggerFactory.getLogger(MusicAssistantHandlerFactory.class);
 
     @Activate
     public MusicAssistantHandlerFactory(final @Reference WebSocketFactory webSocketFactory,
-            final @Reference MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider) {
+            final @Reference MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider,
+            final @Reference AudioHTTPServer audioHTTPServer,
+            final @Reference NetworkAddressService networkAddressService) {
         this.webSocketFactory = webSocketFactory;
         this.stateDescriptionProvider = stateDescriptionProvider;
+        this.audioHTTPServer = audioHTTPServer;
+        this.networkAddressService = networkAddressService;
     }
 
     @Override
@@ -66,9 +78,25 @@ public class MusicAssistantHandlerFactory extends BaseThingHandlerFactory {
         if (THING_TYPE_BRIDGE.equals(thingTypeUID)) {
             return new MusicAssistantBridgeHandler((Bridge) thing, webSocketFactory);
         } else if (THING_TYPE_PLAYER.equals(thingTypeUID)) {
-            return new MusicAssistantPlayerHandler(thing, stateDescriptionProvider);
+            return new MusicAssistantPlayerHandler(thing, stateDescriptionProvider, audioHTTPServer,
+                    createCallbackUrl());
         }
 
         return null;
+    }
+
+    private @Nullable String createCallbackUrl() {
+        final String ipAddress = networkAddressService.getPrimaryIpv4HostAddress();
+        if (ipAddress == null) {
+            logger.warn("No network interface could be found.");
+            return null;
+        }
+        // we do not use SSL as it can cause certificate validation issues.
+        final int port = HttpServiceUtil.getHttpServicePort(bundleContext);
+        if (port == -1) {
+            logger.warn("Cannot find port of the http service.");
+            return null;
+        }
+        return "http://" + ipAddress + ":" + port;
     }
 }

@@ -40,6 +40,7 @@ import org.openhab.binding.musicassistant.internal.api.dto.PlaylistDto;
 import org.openhab.binding.musicassistant.internal.api.dto.QueueItemDto;
 import org.openhab.binding.musicassistant.internal.api.dto.TrackDto;
 import org.openhab.binding.musicassistant.internal.provider.MusicAssistantDynamicStateDescriptionProvider;
+import org.openhab.core.audio.AudioHTTPServer;
 import org.openhab.core.config.core.Configuration;
 import org.openhab.core.library.types.OnOffType;
 import org.openhab.core.library.types.PercentType;
@@ -105,7 +106,8 @@ public class MusicAssistantPlayerHandlerTest {
             when(callback.getBridge(Objects.requireNonNull(thing.getBridgeUID()))).thenReturn(bridge);
 
             stateDescriptionProvider = new MusicAssistantDynamicStateDescriptionProvider();
-            handler = new MusicAssistantPlayerHandler(thing, stateDescriptionProvider);
+            handler = new MusicAssistantPlayerHandler(thing, stateDescriptionProvider, mock(AudioHTTPServer.class),
+                    null);
             handler.setCallback(callback);
             handler.initialize();
         }
@@ -300,7 +302,7 @@ public class MusicAssistantPlayerHandlerTest {
         when(callback.getBridge(Objects.requireNonNull(thing.getBridgeUID()))).thenReturn(bridge);
 
         MusicAssistantPlayerHandler handler = new MusicAssistantPlayerHandler(thing,
-                new MusicAssistantDynamicStateDescriptionProvider());
+                new MusicAssistantDynamicStateDescriptionProvider(), mock(AudioHTTPServer.class), null);
         handler.setCallback(callback);
         handler.initialize();
 
