@@ -38,6 +38,7 @@ import org.openhab.binding.musicassistant.internal.api.dto.PlaylistDto;
 import org.openhab.binding.musicassistant.internal.api.dto.ServerInfoMessageDto;
 import org.openhab.binding.musicassistant.internal.config.MusicAssistantBridgeConfiguration;
 import org.openhab.binding.musicassistant.internal.discovery.MusicAssistantPlayerDiscoveryService;
+import org.openhab.core.config.core.Configuration;
 import org.openhab.core.io.net.http.WebSocketFactory;
 import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.library.types.StringType;
@@ -80,9 +81,13 @@ public class MusicAssistantBridgeHandler extends BaseBridgeHandler implements Mu
     private volatile @Nullable ServerInfoMessageDto lastServerInfo;
     private volatile List<PlaylistDto> playlists = List.of();
 
-    public MusicAssistantBridgeHandler(Bridge bridge, WebSocketFactory wsFactory) {
+    private final @Nullable String autoDetectedCallbackUrl;
+
+    public MusicAssistantBridgeHandler(Bridge bridge, WebSocketFactory wsFactory,
+            @Nullable String autoDetectedCallbackUrl) {
         super(bridge);
         this.wsFactory = wsFactory;
+        this.autoDetectedCallbackUrl = autoDetectedCallbackUrl;
     }
 
     @Override
@@ -93,6 +98,12 @@ public class MusicAssistantBridgeHandler extends BaseBridgeHandler implements Mu
             updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
                     "@text/offline.conf-error.missing-config");
             return;
+        }
+
+        if (config.callbackUrl.isBlank() && autoDetectedCallbackUrl != null) {
+            Configuration editConfig = editConfiguration();
+            editConfig.put("callbackUrl", autoDetectedCallbackUrl);
+            updateConfiguration(editConfig);
         }
 
         stopInitialConnectionJob();
@@ -332,6 +343,17 @@ public class MusicAssistantBridgeHandler extends BaseBridgeHandler implements Mu
 
     public MusicAssistantBridgeConfiguration getBridgeConfiguration() {
         return getConfigAs(MusicAssistantBridgeConfiguration.class);
+    }
+
+    public @Nullable String getCallbackUrl() {
+        String url = getBridgeConfiguration().callbackUrl;
+        if (url.isBlank()) {
+            return null;
+        }
+        while (url.endsWith("/")) {
+            url = url.substring(0, url.length() - 1);
+        }
+        return url;
     }
 
     private void stopInitialConnectionJob() {

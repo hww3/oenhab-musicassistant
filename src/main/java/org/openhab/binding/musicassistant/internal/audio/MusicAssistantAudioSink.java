@@ -109,6 +109,7 @@ public class MusicAssistantAudioSink extends AudioSinkSync implements ThingHandl
         if (announcementVolume != null) {
             args.addProperty("volume_level", announcementVolume.intValue());
         }
+        args.addProperty("pre_announce", bridge.getBridgeConfiguration().preAnnounce);
         bridge.sendCommand("players/cmd/play_announcement", args).exceptionally(err -> {
             logger.warn("Announcement command failed for player {}: {}", localHandler.getPlayerId(), err.getMessage());
             return JsonNull.INSTANCE;

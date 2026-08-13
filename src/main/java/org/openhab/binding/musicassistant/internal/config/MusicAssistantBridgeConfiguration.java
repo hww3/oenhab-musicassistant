@@ -25,6 +25,8 @@ public class MusicAssistantBridgeConfiguration {
     public String hostname = "";
     public int port = 8095;
     public String token = "";
+    public String callbackUrl = "";
+    public boolean preAnnounce;
 
     public boolean isValid() {
         return port > 0 && !hostname.isBlank() && !token.isBlank();

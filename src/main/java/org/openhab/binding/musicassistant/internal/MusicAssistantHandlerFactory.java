@@ -76,7 +76,7 @@ public class MusicAssistantHandlerFactory extends BaseThingHandlerFactory {
         ThingTypeUID thingTypeUID = thing.getThingTypeUID();
 
         if (THING_TYPE_BRIDGE.equals(thingTypeUID)) {
-            return new MusicAssistantBridgeHandler((Bridge) thing, webSocketFactory);
+            return new MusicAssistantBridgeHandler((Bridge) thing, webSocketFactory, createCallbackUrl());
         } else if (THING_TYPE_PLAYER.equals(thingTypeUID)) {
             return new MusicAssistantPlayerHandler(thing, stateDescriptionProvider, audioHTTPServer,
                     createCallbackUrl());

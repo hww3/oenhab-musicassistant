@@ -24,13 +24,25 @@ This binding has no global configuration.
 
 ### `server` Bridge Configuration
 
-| Name     | Type    | Description                                                   | Default | Required |
-|----------|---------|---------------------------------------------------------------|---------|----------|
-| hostname | text    | Hostname or IP address of the Music Assistant server          | N/A     | yes      |
-| port     | integer | Port of the Music Assistant server                            | 8095    | no       |
-| token    | text    | Long-lived access token generated in Music Assistant settings | N/A     | yes      |
+| Name        | Type    | Description                                                                        | Default                    | Required |
+|-------------|---------|------------------------------------------------------------------------------------|----------------------------|----------|
+| hostname    | text    | Hostname or IP address of the Music Assistant server                               | N/A                        | yes      |
+| port        | integer | Port of the Music Assistant server                                                 | 8095                       | no       |
+| token       | text    | Long-lived access token generated in Music Assistant settings                      | N/A                        | yes      |
+| callbackUrl | text    | Base URL Music Assistant should use to fetch openHAB-served announcement audio     | Auto-detected and prefilled | no      |
+| preAnnounce | boolean | Whether Music Assistant should play its pre-announcement attention sound first     | false                      | no       |
 
 To generate a long-lived access token, open Music Assistant, go to Settings, then Users, select your user, open Tokens, and create a new token.
+
+`callbackUrl` is mainly for systems where openHAB is reachable on more than one network address. By default,
+the binding auto-detects an HTTP base URL and pre-populates that value in the bridge configuration so you can
+see exactly what will be used for announcement playback. If Music Assistant reaches openHAB through a different
+interface, hostname, reverse proxy, or subnet than the auto-detected one, override `callbackUrl` with the
+correct externally reachable base URL. Any trailing `/` is ignored by the binding to avoid malformed
+announcement URLs.
+
+`preAnnounce` maps to Music Assistant's `pre_announce` flag for `players/cmd/play_announcement`. Enable it if
+you want Music Assistant to play its short attention chime before spoken announcements such as text-to-speech.
 
 ### `player` Thing Configuration
 
@@ -89,7 +101,7 @@ automations (leaving home, end of day, etc.), and `control`'s pause/play for nor
 ### Thing Configuration
 
 ```java
-Bridge musicassistant:server:myserver "Music Assistant" [hostname="192.168.1.100", port=8095, token="your-long-lived-token"] {
+Bridge musicassistant:server:myserver "Music Assistant" [hostname="192.168.1.100", port=8095, token="your-long-lived-token", callbackUrl="http://192.168.1.50:8080", preAnnounce=true] {
     Thing player kitchen "Kitchen Speaker" [playerId="squeezelite_kitchen"]
     Thing player livingroom "Living Room" [playerId="sonos_living_room"]
 }

@@ -15,10 +15,12 @@ package org.openhab.binding.musicassistant.internal.handler;
 import static org.openhab.binding.musicassistant.internal.MusicAssistantBindingConstants.*;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -34,9 +36,11 @@ import org.openhab.binding.musicassistant.internal.api.dto.PlayerQueueDto;
 import org.openhab.binding.musicassistant.internal.api.dto.PlaylistDto;
 import org.openhab.binding.musicassistant.internal.api.dto.QueueItemDto;
 import org.openhab.binding.musicassistant.internal.api.dto.TrackDto;
+import org.openhab.binding.musicassistant.internal.audio.MusicAssistantAudioSink;
 import org.openhab.binding.musicassistant.internal.config.MusicAssistantBridgeConfiguration;
 import org.openhab.binding.musicassistant.internal.config.MusicAssistantPlayerConfiguration;
 import org.openhab.binding.musicassistant.internal.provider.MusicAssistantDynamicStateDescriptionProvider;
+import org.openhab.core.audio.AudioHTTPServer;
 import org.openhab.core.io.net.http.HttpUtil;
 import org.openhab.core.library.types.DecimalType;
 import org.openhab.core.library.types.NextPreviousType;
@@ -54,6 +58,7 @@ import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingStatusDetail;
 import org.openhab.core.thing.binding.BaseThingHandler;
+import org.openhab.core.thing.binding.ThingHandlerService;
 import org.openhab.core.types.Command;
 import org.openhab.core.types.RefreshType;
 import org.openhab.core.types.State;
@@ -83,9 +88,12 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
 
     private final Logger logger = LoggerFactory.getLogger(MusicAssistantPlayerHandler.class);
     private final MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider;
+    private final AudioHTTPServer audioHTTPServer;
+    private final @Nullable String callbackUrl;
 
     private String playerId = "";
     private @Nullable MusicAssistantBridgeHandler bridgeHandler;
+    private @Nullable PercentType cachedVolume;
     private @Nullable String lastFetchedImageUrl;
     private double baseElapsedTime;
     private double baseElapsedTimeLastUpdated;
@@ -105,9 +113,12 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
     private @Nullable PlayerMediaDto lastMedia;
 
     public MusicAssistantPlayerHandler(Thing thing,
-            MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider) {
+            MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider, AudioHTTPServer audioHTTPServer,
+            @Nullable String callbackUrl) {
         super(thing);
         this.stateDescriptionProvider = stateDescriptionProvider;
+        this.audioHTTPServer = audioHTTPServer;
+        this.callbackUrl = callbackUrl;
     }
 
     @Override
@@ -153,6 +164,38 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
             handler.unregisterPlayerListener(playerId);
             bridgeHandler = null;
         }
+    }
+
+    @Override
+    public Collection<Class<? extends ThingHandlerService>> getServices() {
+        return Set.of(MusicAssistantAudioSink.class);
+    }
+
+    public String getPlayerId() {
+        return playerId;
+    }
+
+    public @Nullable MusicAssistantBridgeHandler getBridgeHandler() {
+        return bridgeHandler;
+    }
+
+    public AudioHTTPServer getAudioHTTPServer() {
+        return audioHTTPServer;
+    }
+
+    public @Nullable String getCallbackUrl() {
+        MusicAssistantBridgeHandler handler = bridgeHandler;
+        if (handler != null) {
+            String configured = handler.getCallbackUrl();
+            if (configured != null) {
+                return configured;
+            }
+        }
+        return callbackUrl;
+    }
+
+    public @Nullable PercentType getPlayerVolume() {
+        return cachedVolume;
     }
 
     @Override
@@ -384,8 +427,11 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
         // Update volume channel
         Integer volumeLevel = player.volumeLevel;
         if (volumeLevel != null) {
-            updateState(CHANNEL_VOLUME, new PercentType(Math.max(0, Math.min(100, volumeLevel))));
+            PercentType volumePercent = new PercentType(Math.max(0, Math.min(100, volumeLevel)));
+            cachedVolume = volumePercent;
+            updateState(CHANNEL_VOLUME, volumePercent);
         } else {
+            cachedVolume = null;
             updateState(CHANNEL_VOLUME, UnDefType.UNDEF);
         }
 

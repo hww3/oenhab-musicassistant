@@ -28,6 +28,7 @@ import java.util.concurrent.CompletableFuture;
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.openhab.binding.musicassistant.internal.config.MusicAssistantBridgeConfiguration;
 import org.openhab.binding.musicassistant.internal.handler.MusicAssistantBridgeHandler;
 import org.openhab.binding.musicassistant.internal.handler.MusicAssistantPlayerHandler;
 import org.openhab.core.audio.AudioFormat;
@@ -67,6 +68,7 @@ public class MusicAssistantAudioSinkTest {
         when(thing.getUID()).thenReturn(thingUID);
         when(thing.getLabel()).thenReturn("Test Player");
         when(bridge.sendCommand(anyString(), any())).thenReturn(CompletableFuture.completedFuture(JsonNull.INSTANCE));
+        when(bridge.getBridgeConfiguration()).thenReturn(new MusicAssistantBridgeConfiguration());
         sink.setThingHandler(handler);
     }
 
@@ -191,8 +193,9 @@ public class MusicAssistantAudioSinkTest {
             boolean hasPlayerId = args.has("player_id"); // NOT "playerId"
             boolean hasUrl = args.has("url"); // NOT "audioUrl", "announcement_url"
             boolean hasVolume = args.has("volume_level"); // NOT "volume", "volumeLevel"
-            boolean noExtraKeys = args.size() == 3; // Only these 3 keys
-            return hasPlayerId && hasUrl && hasVolume && noExtraKeys;
+            boolean hasPreAnnounce = args.has("pre_announce"); // NOT "preAnnounce"
+            boolean noExtraKeys = args.size() == 4; // Only these 4 keys
+            return hasPlayerId && hasUrl && hasVolume && hasPreAnnounce && noExtraKeys;
         }));
     }
 }

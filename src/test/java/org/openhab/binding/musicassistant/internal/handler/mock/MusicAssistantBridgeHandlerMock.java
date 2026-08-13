@@ -66,7 +66,7 @@ public class MusicAssistantBridgeHandlerMock extends MusicAssistantBridgeHandler
     }
 
     public MusicAssistantBridgeHandlerMock(Bridge bridge, WebSocketFactory wsFactory) {
-        super(bridge, wsFactory);
+        super(bridge, wsFactory, null);
     }
 
     @Override
