@@ -31,6 +31,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
+import org.eclipse.jdt.annotation.Nullable;
 import org.junit.jupiter.api.Test;
 import org.openhab.binding.musicassistant.internal.api.dto.ItemMappingDto;
 import org.openhab.binding.musicassistant.internal.api.dto.PlayerDto;
@@ -42,6 +43,7 @@ import org.openhab.binding.musicassistant.internal.api.dto.TrackDto;
 import org.openhab.binding.musicassistant.internal.provider.MusicAssistantDynamicStateDescriptionProvider;
 import org.openhab.core.audio.AudioHTTPServer;
 import org.openhab.core.config.core.Configuration;
+import org.openhab.core.library.types.IncreaseDecreaseType;
 import org.openhab.core.library.types.OnOffType;
 import org.openhab.core.library.types.PercentType;
 import org.openhab.core.library.types.PlayPauseType;
@@ -53,9 +55,13 @@ import org.openhab.core.thing.Channel;
 import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
+import org.openhab.core.thing.ThingStatusDetail;
+import org.openhab.core.thing.ThingStatusInfo;
 import org.openhab.core.thing.ThingUID;
 import org.openhab.core.thing.binding.ThingHandlerCallback;
+import org.openhab.core.types.RefreshType;
 import org.openhab.core.types.StateDescription;
+import org.openhab.core.types.StateOption;
 import org.openhab.core.types.UnDefType;
 
 import com.google.gson.JsonArray;
@@ -101,13 +107,13 @@ public class MusicAssistantPlayerHandlerTest {
             registeredPlayer.available = true;
             registeredPlayer.enabled = true;
             when(bridgeHandler.getPlayerRegistry()).thenReturn(Map.of("test-player-id", registeredPlayer));
+            when(bridgeHandler.findPlayer("test-player-id")).thenReturn(registeredPlayer);
 
             callback = mock(ThingHandlerCallback.class);
             when(callback.getBridge(Objects.requireNonNull(thing.getBridgeUID()))).thenReturn(bridge);
 
             stateDescriptionProvider = new MusicAssistantDynamicStateDescriptionProvider();
-            handler = new MusicAssistantPlayerHandler(thing, stateDescriptionProvider, mock(AudioHTTPServer.class),
-                    null);
+            handler = new MusicAssistantPlayerHandler(thing, stateDescriptionProvider, mock(AudioHTTPServer.class));
             handler.setCallback(callback);
             handler.initialize();
         }
@@ -123,7 +129,6 @@ public class MusicAssistantPlayerHandlerTest {
         player.playbackState = "paused";
         player.volumeLevel = Integer.valueOf(75);
         player.volumeMuted = Boolean.FALSE;
-        player.elapsedTime = Double.valueOf(42.5);
         player.provider = "squeezelite";
         player.type = "player";
         if (withMedia) {
@@ -139,6 +144,34 @@ public class MusicAssistantPlayerHandlerTest {
         return player;
     }
 
+    private static PlayerQueueDto createQueue(String queueId, boolean shuffle, String repeat) {
+        PlayerQueueDto queue = new PlayerQueueDto();
+        queue.queueId = queueId;
+        queue.shuffleEnabled = shuffle;
+        queue.repeatMode = repeat;
+        return queue;
+    }
+
+    private static PlayerMediaDto createMediaAt(double elapsed, double updatedAt) {
+        PlayerMediaDto media = new PlayerMediaDto();
+        media.uri = "library://track/1";
+        media.elapsedTime = elapsed;
+        media.elapsedTimeLastUpdated = updatedAt;
+        return media;
+    }
+
+    private static double now() {
+        return System.currentTimeMillis() / 1000.0;
+    }
+
+    private static boolean isSecondsAbove(Object state, double min) {
+        if (!(state instanceof QuantityType<?> quantity)) {
+            return false;
+        }
+        QuantityType<?> inSeconds = quantity.toUnit(Units.SECOND);
+        return inSeconds != null && inSeconds.doubleValue() > min;
+    }
+
     @Test
     public void testOnPlayerUpdatedUpdatesChannels() {
         TestSetup t = new TestSetup();
@@ -151,6 +184,30 @@ public class MusicAssistantPlayerHandlerTest {
                 eq(new StringType("Test Song")));
         verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_CURRENT_ARTIST)),
                 eq(new StringType("Test Artist")));
+    }
+
+    @Test
+    public void testRefreshReplaysLastStateForItemsLinkedLater() {
+        TestSetup t = new TestSetup();
+        t.handler.onPlayerUpdated(createTestPlayer(true));
+        clearInvocations(t.callback);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_VOLUME), RefreshType.REFRESH);
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_CURRENT_TITLE), RefreshType.REFRESH);
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_VOLUME)), eq(new PercentType(75)));
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_CURRENT_TITLE)),
+                eq(new StringType("Test Song")));
+    }
+
+    @Test
+    public void testRefreshBeforeAnyUpdateSendsNothing() {
+        TestSetup t = new TestSetup();
+        clearInvocations(t.callback);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_VOLUME), RefreshType.REFRESH);
+
+        verify(t.callback, never()).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_VOLUME)), any());
     }
 
     @Test
@@ -175,8 +232,24 @@ public class MusicAssistantPlayerHandlerTest {
     }
 
     @Test
+    public void testHandleCommandVolumeStepsUpAndDown() {
+        TestSetup t = new TestSetup();
+        ChannelUID volume = new ChannelUID(t.thing.getUID(), CHANNEL_VOLUME);
+
+        t.handler.handleCommand(volume, IncreaseDecreaseType.INCREASE);
+        t.handler.handleCommand(volume, IncreaseDecreaseType.DECREASE);
+
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/volume_up"),
+                argThat(args -> "test-player-id".equals(args.get("player_id").getAsString())));
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/volume_down"),
+                argThat(args -> "test-player-id".equals(args.get("player_id").getAsString())));
+        verify(t.bridgeHandler, never()).sendCommand(eq("players/cmd/volume_set"), any());
+    }
+
+    @Test
     public void testHandleCommandShuffleRoutesToQueueEndpoint() {
         TestSetup t = new TestSetup();
+        when(t.bridgeHandler.getQueue("test-player-id")).thenReturn(createQueue("test-player-id", false, "off"));
         t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SHUFFLE), OnOffType.ON);
 
         // MA's set_shuffle(queue_id, shuffle_enabled) binds kwargs by name and silently drops
@@ -191,18 +264,48 @@ public class MusicAssistantPlayerHandlerTest {
     @Test
     public void testHandleCommandRepeatRoutesToQueueEndpoint() {
         TestSetup t = new TestSetup();
+        when(t.bridgeHandler.getQueue("test-player-id")).thenReturn(createQueue("test-player-id", false, "off"));
         t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_REPEAT), new StringType("all"));
 
         verify(t.bridgeHandler).sendCommand(eq("player_queues/repeat"), any());
     }
 
     @Test
-    public void testHandleCommandSeekSendsQueueSeekWithRequestedPosition() {
+    public void testHandleCommandShuffleOnSyncedPlayerTargetsLeaderQueue() {
+        TestSetup t = new TestSetup();
+        when(t.bridgeHandler.getQueue("leader-id")).thenReturn(createQueue("leader-id", false, "off"));
+        PlayerDto player = createTestPlayer(false);
+        player.activeSource = "leader-id";
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SHUFFLE), OnOffType.ON);
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_REPEAT), new StringType("one"));
+
+        verify(t.bridgeHandler).sendCommand(eq("player_queues/shuffle"),
+                argThat(args -> "leader-id".equals(args.get("queue_id").getAsString())));
+        verify(t.bridgeHandler).sendCommand(eq("player_queues/repeat"),
+                argThat(args -> "leader-id".equals(args.get("queue_id").getAsString())));
+    }
+
+    @Test
+    public void testHandleCommandShuffleWithoutActiveQueueSendsNothing() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.activeSource = "linein";
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SHUFFLE), OnOffType.ON);
+
+        verify(t.bridgeHandler, never()).sendCommand(eq("player_queues/shuffle"), any());
+    }
+
+    @Test
+    public void testHandleCommandSeekSendsPlayerSeekWithRequestedPosition() {
         TestSetup t = new TestSetup();
         t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SEEK), new QuantityType<>(50, Units.SECOND));
 
-        verify(t.bridgeHandler).sendCommand(eq("player_queues/seek"),
-                argThat(args -> "test-player-id".equals(args.get("queue_id").getAsString())
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/seek"),
+                argThat(args -> "test-player-id".equals(args.get("player_id").getAsString())
                         && args.get("position").getAsInt() == 50));
     }
 
@@ -215,7 +318,7 @@ public class MusicAssistantPlayerHandlerTest {
         t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SEEK), new QuantityType<>(999, Units.SECOND));
 
         // createTestPlayer(true) sets media.duration = 180
-        verify(t.bridgeHandler).sendCommand(eq("player_queues/seek"),
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/seek"),
                 argThat(args -> args.get("position").getAsInt() == 180));
     }
 
@@ -224,7 +327,7 @@ public class MusicAssistantPlayerHandlerTest {
         TestSetup t = new TestSetup();
         t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SEEK), new QuantityType<>(-10, Units.SECOND));
 
-        verify(t.bridgeHandler).sendCommand(eq("player_queues/seek"),
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/seek"),
                 argThat(args -> args.get("position").getAsInt() == 0));
     }
 
@@ -233,10 +336,9 @@ public class MusicAssistantPlayerHandlerTest {
         TestSetup t = new TestSetup();
         t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SEEK), new QuantityType<>(42, Units.SECOND));
 
-        // Must not wait for the server's confirming queue_time_updated event: the displayed
-        // elapsed time should jump immediately to the requested (clamped) position.
+        // The displayed elapsed time should jump to the requested position without waiting for the server.
         verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)),
-                eq(new QuantityType<>(42.0, Units.SECOND)));
+                eq(new QuantityType<>(42, Units.SECOND)));
     }
 
     @Test
@@ -296,13 +398,13 @@ public class MusicAssistantPlayerHandlerTest {
         MusicAssistantBridgeHandler bridgeHandler = mock(MusicAssistantBridgeHandler.class);
         when(bridge.getHandler()).thenReturn(bridgeHandler);
         when(bridge.getStatus()).thenReturn(ThingStatus.ONLINE);
-        when(bridgeHandler.getPlayerRegistry()).thenReturn(Map.of());
+        when(bridgeHandler.findPlayer("unknown-player-id")).thenReturn(null);
 
         ThingHandlerCallback callback = mock(ThingHandlerCallback.class);
         when(callback.getBridge(Objects.requireNonNull(thing.getBridgeUID()))).thenReturn(bridge);
 
         MusicAssistantPlayerHandler handler = new MusicAssistantPlayerHandler(thing,
-                new MusicAssistantDynamicStateDescriptionProvider(), mock(AudioHTTPServer.class), null);
+                new MusicAssistantDynamicStateDescriptionProvider(), mock(AudioHTTPServer.class));
         handler.setCallback(callback);
         handler.initialize();
 
@@ -311,12 +413,53 @@ public class MusicAssistantPlayerHandlerTest {
     }
 
     @Test
-    public void testOnQueueTimeUpdatedUpdatesElapsedChannel() {
-        TestSetup t = new TestSetup();
-        t.handler.onQueueTimeUpdated(123.5);
+    public void testInitializeKeepsAnUnavailablePlayerOffline() {
+        Thing thing = mockThing("off-player-id");
+        Bridge bridge = mock(Bridge.class);
+        MusicAssistantBridgeHandler bridgeHandler = mock(MusicAssistantBridgeHandler.class);
+        when(bridge.getHandler()).thenReturn(bridgeHandler);
+        when(bridge.getStatus()).thenReturn(ThingStatus.ONLINE);
+        PlayerDto player = new PlayerDto();
+        player.playerId = "off-player-id";
+        player.enabled = true;
+        player.available = false;
+        when(bridgeHandler.findPlayer("off-player-id")).thenReturn(player);
+        ThingHandlerCallback callback = mock(ThingHandlerCallback.class);
+        when(callback.getBridge(Objects.requireNonNull(thing.getBridgeUID()))).thenReturn(bridge);
 
-        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)),
-                eq(new QuantityType<>(123.5, Units.SECOND)));
+        MusicAssistantPlayerHandler handler = new MusicAssistantPlayerHandler(thing,
+                new MusicAssistantDynamicStateDescriptionProvider(), mock(AudioHTTPServer.class));
+        handler.setCallback(callback);
+        handler.initialize();
+
+        verify(callback, never()).statusUpdated(eq(thing), argThat(info -> info.getStatus() == ThingStatus.ONLINE));
+        verify(callback).statusUpdated(eq(thing), argThat(info -> info.getStatus() == ThingStatus.OFFLINE));
+    }
+
+    @Test
+    public void testBridgeComingOnlineSetsStatusFromWhatTheServerReports() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.available = false;
+        when(t.bridgeHandler.findPlayer("test-player-id")).thenReturn(player);
+        clearInvocations(t.callback);
+
+        t.handler.bridgeStatusChanged(new ThingStatusInfo(ThingStatus.ONLINE, ThingStatusDetail.NONE, null));
+
+        verify(t.callback).statusUpdated(eq(t.thing), argThat(
+                info -> info.getStatus() == ThingStatus.OFFLINE && info.getStatusDetail() == ThingStatusDetail.NONE));
+    }
+
+    @Test
+    public void testPlayerUpdateWhileBridgeIsOfflineKeepsBridgeOffline() {
+        TestSetup t = new TestSetup();
+        when(t.bridge.getStatus()).thenReturn(ThingStatus.OFFLINE);
+        clearInvocations(t.callback);
+
+        t.handler.onPlayerUpdated(createTestPlayer(false));
+
+        verify(t.callback).statusUpdated(eq(t.thing), argThat(info -> info.getStatus() == ThingStatus.OFFLINE
+                && info.getStatusDetail() == ThingStatusDetail.BRIDGE_OFFLINE));
     }
 
     @Test
@@ -324,18 +467,12 @@ public class MusicAssistantPlayerHandlerTest {
         TestSetup t = new TestSetup();
         PlayerDto player = createTestPlayer(false);
         player.playbackState = "playing";
-        player.elapsedTime = Double.valueOf(100.0);
-        player.elapsedTimeLastUpdated = Double.valueOf(System.currentTimeMillis() / 1000.0 - 5.0);
+        player.currentMedia = createMediaAt(100.0, now() - 5.0);
 
         t.handler.onPlayerUpdated(player);
 
-        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)), argThat(state -> {
-            if (!(state instanceof QuantityType<?> quantity)) {
-                return false;
-            }
-            QuantityType<?> inSeconds = quantity.toUnit(Units.SECOND);
-            return inSeconds != null && inSeconds.doubleValue() > 100.0;
-        }));
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)),
+                argThat(state -> isSecondsAbove(state, 104.0)));
         t.handler.dispose();
     }
 
@@ -344,17 +481,54 @@ public class MusicAssistantPlayerHandlerTest {
         TestSetup t = new TestSetup();
         PlayerDto player = createTestPlayer(false);
         player.playbackState = "paused";
-        player.elapsedTime = Double.valueOf(50.0);
-        player.elapsedTimeLastUpdated = Double.valueOf(System.currentTimeMillis() / 1000.0 - 5.0);
+        player.currentMedia = createMediaAt(50.0, now() - 5.0);
 
         t.handler.onPlayerUpdated(player);
 
         verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)),
-                eq(new QuantityType<>(50.0, Units.SECOND)));
+                eq(new QuantityType<>(50, Units.SECOND)));
     }
 
     @Test
-    public void testOnPlayerUpdatedTreatsZeroVolumeAsMutedEvenWhenFlagSaysFalse() {
+    public void testOnPlayerUpdatedRoundsElapsedToWholeSeconds() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.playbackState = "paused";
+        player.currentMedia = createMediaAt(23.651318788528442, now());
+
+        t.handler.onPlayerUpdated(player);
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)),
+                eq(new QuantityType<>(24, Units.SECOND)));
+    }
+
+    @Test
+    public void testOnPlayerUpdatedCorrectsElapsedForServerClockOffset() {
+        TestSetup t = new TestSetup();
+        // Server clock runs 60 s ahead, and reported the position 5 s ago by its own clock.
+        when(t.bridgeHandler.getServerTimeOffset()).thenReturn(60.0);
+        PlayerDto player = createTestPlayer(false);
+        player.playbackState = "playing";
+        player.currentMedia = createMediaAt(100.0, now() + 60.0 - 5.0);
+
+        t.handler.onPlayerUpdated(player);
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)),
+                argThat(state -> isSecondsAbove(state, 104.0) && !isSecondsAbove(state, 110.0)));
+        t.handler.dispose();
+    }
+
+    @Test
+    public void testOnPlayerUpdatedWithoutMediaPositionSetsElapsedUndef() {
+        TestSetup t = new TestSetup();
+
+        t.handler.onPlayerUpdated(createTestPlayer(false));
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)), eq(UnDefType.UNDEF));
+    }
+
+    @Test
+    public void testOnPlayerUpdatedDoesNotTreatZeroVolumeAsMuted() {
         TestSetup t = new TestSetup();
         PlayerDto player = createTestPlayer(false);
         player.volumeLevel = Integer.valueOf(0);
@@ -362,7 +536,7 @@ public class MusicAssistantPlayerHandlerTest {
 
         t.handler.onPlayerUpdated(player);
 
-        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_MUTE)), eq(OnOffType.ON));
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_MUTE)), eq(OnOffType.OFF));
     }
 
     @Test
@@ -437,17 +611,45 @@ public class MusicAssistantPlayerHandlerTest {
     }
 
     @Test
-    public void testOnQueueUpdatedWithElapsedTimeRebasesElapsedChannel() {
+    public void testOnQueueUpdatedIgnoresQueuesThePlayerIsNotPlayingFrom() {
         TestSetup t = new TestSetup();
-        PlayerQueueDto queue = new PlayerQueueDto();
-        queue.queueId = "test-player-id";
-        queue.elapsedTime = Double.valueOf(12.0);
-        queue.elapsedTimeLastUpdated = Double.valueOf(System.currentTimeMillis() / 1000.0);
 
-        t.handler.onQueueUpdated(queue);
+        t.handler.onQueueUpdated(createQueue("other-player-id", true, "all"));
 
-        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)),
-                eq(new QuantityType<>(12.0, Units.SECOND)));
+        verify(t.callback, never()).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_SHUFFLE)), any());
+    }
+
+    @Test
+    public void testSyncedPlayerFollowsLeaderQueue() {
+        TestSetup t = new TestSetup();
+        when(t.bridgeHandler.getQueue("leader-id")).thenReturn(createQueue("leader-id", true, "all"));
+        PlayerDto player = createTestPlayer(false);
+        player.activeSource = "leader-id";
+
+        // Switching to the leader pulls its current queue state from the bridge.
+        t.handler.onPlayerUpdated(player);
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_SHUFFLE)), eq(OnOffType.ON));
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_REPEAT)), eq(new StringType("all")));
+
+        // Later updates to the leader's queue apply; the player's own idle queue is ignored.
+        clearInvocations(t.callback);
+        t.handler.onQueueUpdated(createQueue("test-player-id", false, "off"));
+        verify(t.callback, never()).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_SHUFFLE)), any());
+        t.handler.onQueueUpdated(createQueue("leader-id", false, "one"));
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_REPEAT)), eq(new StringType("one")));
+    }
+
+    @Test
+    public void testActiveSourceWithoutQueueClearsQueueChannels() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.activeSource = "linein";
+
+        t.handler.onPlayerUpdated(player);
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_SHUFFLE)), eq(UnDefType.UNDEF));
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_NEXT_TRACK_TITLE)),
+                eq(UnDefType.UNDEF));
     }
 
     @Test
@@ -618,29 +820,234 @@ public class MusicAssistantPlayerHandlerTest {
     }
 
     @Test
-    public void testOnPlayerUpdatedStopsTrustingPlayerElapsedTimeOnceQueueElapsedTimeSeen() {
+    public void testHandleCommandPlaylistOnSyncedPlayerLetsTheServerPickTheQueue() {
         TestSetup t = new TestSetup();
-
-        // Queue reports a fresh, correct per-track position for a newly started track.
-        PlayerQueueDto queue = new PlayerQueueDto();
-        queue.queueId = "test-player-id";
-        queue.elapsedTime = Double.valueOf(5.0);
-        queue.elapsedTimeLastUpdated = Double.valueOf(System.currentTimeMillis() / 1000.0);
-        t.handler.onQueueUpdated(queue);
-
-        // A subsequent player_updated event carries the flow-mode cumulative stream position
-        // (e.g. left over from a prior track), which must not overwrite the queue-sourced value.
+        when(t.bridgeHandler.getQueue("leader-id")).thenReturn(createQueue("leader-id", false, "off"));
         PlayerDto player = createTestPlayer(false);
-        player.elapsedTime = Double.valueOf(700.0);
-        player.elapsedTimeLastUpdated = Double.valueOf(System.currentTimeMillis() / 1000.0);
+        player.activeSource = "leader-id";
         t.handler.onPlayerUpdated(player);
 
-        verify(t.callback, never()).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_ELAPSED)), argThat(state -> {
-            if (!(state instanceof QuantityType<?> quantity)) {
-                return false;
-            }
-            QuantityType<?> inSeconds = quantity.toUnit(Units.SECOND);
-            return inSeconds != null && inSeconds.doubleValue() > 100.0;
-        }));
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_PLAYLIST),
+                new StringType("library://playlist/99"));
+
+        // MA decides from the player's settings whether it plays to the group or leaves it.
+        verify(t.bridgeHandler).sendCommand(eq("player_queues/play_media"),
+                argThat(args -> "test-player-id".equals(args.get("queue_id").getAsString())));
+    }
+
+    private static PlayerDto otherPlayer(String playerId, String name) {
+        PlayerDto player = new PlayerDto();
+        player.playerId = playerId;
+        player.name = name;
+        return player;
+    }
+
+    private @Nullable StateDescription groupLeaderDescription(TestSetup t) {
+        ChannelUID channelUID = new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_LEADER);
+        Channel channel = mock(Channel.class);
+        when(channel.getUID()).thenReturn(channelUID);
+        return t.stateDescriptionProvider.getStateDescription(channel, null, null);
+    }
+
+    @Test
+    public void testStandalonePlayerLeadsItselfAndOffersPlayersItCanJoin() {
+        TestSetup t = new TestSetup();
+        when(t.bridgeHandler.findPlayer("kitchen")).thenReturn(otherPlayer("kitchen", "Kitchen"));
+        when(t.bridgeHandler.findPlayer("bath")).thenReturn(otherPlayer("bath", "Bath"));
+        PlayerDto player = createTestPlayer(false);
+        player.canGroupWith = List.of("kitchen", "bath");
+
+        t.handler.onPlayerUpdated(player);
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_GROUP_LEADER)),
+                eq(new StringType("test-player-id")));
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_GROUP_MEMBERS)),
+                eq(new StringType("")));
+        StateDescription description = groupLeaderDescription(t);
+        assertNotNull(description);
+        assertEquals(List.of("test-player-id", "bath", "kitchen"),
+                description.getOptions().stream().map(StateOption::getValue).toList());
+        assertEquals(List.of("Test Player", "Bath", "Kitchen"),
+                description.getOptions().stream().map(StateOption::getLabel).toList());
+    }
+
+    @Test
+    public void testSyncedPlayerShowsItsLeader() {
+        TestSetup t = new TestSetup();
+        when(t.bridgeHandler.findPlayer("leader-id")).thenReturn(otherPlayer("leader-id", "Living Room"));
+        PlayerDto player = createTestPlayer(false);
+        player.syncedTo = "leader-id";
+
+        t.handler.onPlayerUpdated(player);
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_GROUP_LEADER)),
+                eq(new StringType("leader-id")));
+        StateDescription description = groupLeaderDescription(t);
+        assertNotNull(description);
+        assertEquals("Living Room", description.getOptions().get(1).getLabel());
+    }
+
+    @Test
+    public void testGroupPlayerHoldingThePlayerIsItsLeader() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.activeGroup = "syncgroup_1";
+        player.syncedTo = "leader-id";
+
+        t.handler.onPlayerUpdated(player);
+
+        verify(t.callback).stateUpdated(argThat(uid -> uid.getId().equals(CHANNEL_GROUP_LEADER)),
+                eq(new StringType("syncgroup_1")));
+    }
+
+    @Test
+    public void testSelectingAnotherLeaderJoinsIt() {
+        TestSetup t = new TestSetup();
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_LEADER), new StringType("kitchen"));
+
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/group"),
+                argThat(args -> "test-player-id".equals(args.get("player_id").getAsString())
+                        && "kitchen".equals(args.get("target_player").getAsString())));
+    }
+
+    @Test
+    public void testSelectingItselfAsLeaderLeavesTheGroup() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.syncedTo = "living";
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_LEADER),
+                new StringType("test-player-id"));
+
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/ungroup"),
+                argThat(args -> "test-player-id".equals(args.get("player_id").getAsString())));
+        verify(t.bridgeHandler, never()).sendCommand(eq("players/cmd/group"), any());
+    }
+
+    @Test
+    public void testLeaderSelectingItselfKeepsItsGroup() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.groupMembers = List.of("test-player-id", "kitchen");
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_LEADER),
+                new StringType("test-player-id"));
+
+        // Ungroup would hand the group to a member.
+        verify(t.bridgeHandler, never()).sendCommand(eq("players/cmd/ungroup"), any());
+    }
+
+    @Test
+    public void testSelectingTheCurrentLeaderSendsNothing() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.syncedTo = "living";
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_LEADER), new StringType("living"));
+
+        verify(t.bridgeHandler, never()).sendCommand(eq("players/cmd/group"), any());
+    }
+
+    @Test
+    public void testGroupPlayerIgnoresGroupLeaderAndOffersOnlyItself() {
+        TestSetup t = new TestSetup();
+        when(t.bridgeHandler.findPlayer("kitchen")).thenReturn(otherPlayer("kitchen", "Kitchen"));
+        PlayerDto player = createTestPlayer(false);
+        player.type = "group";
+        player.groupMembers = List.of("kitchen");
+        player.canGroupWith = List.of("kitchen");
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_LEADER), new StringType("kitchen"));
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_LEADER),
+                new StringType("test-player-id"));
+
+        // Ungrouping a group player stops all of its members.
+        verify(t.bridgeHandler, never()).sendCommand(eq("players/cmd/group"), any());
+        verify(t.bridgeHandler, never()).sendCommand(eq("players/cmd/ungroup"), any());
+        StateDescription description = groupLeaderDescription(t);
+        assertNotNull(description);
+        assertEquals(List.of("test-player-id"), description.getOptions().stream().map(StateOption::getValue).toList());
+    }
+
+    @Test
+    public void testGroupMembersCommandAlsoUndoesTheLastChangeNotReportedYet() {
+        TestSetup t = new TestSetup();
+        ChannelUID members = new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_MEMBERS);
+
+        t.handler.handleCommand(members, new StringType("kitchen"));
+        // Sent before MA reports kitchen in the group.
+        t.handler.handleCommand(members, new StringType("office"));
+
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/set_members"),
+                argThat(args -> "[\"office\"]".equals(args.get("player_ids_to_add").toString())
+                        && "[\"kitchen\"]".equals(args.get("player_ids_to_remove").toString())));
+    }
+
+    @Test
+    public void testGroupMembersCommandSendsOnlyTheChanges() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.groupMembers = List.of("test-player-id", "kitchen", "bath");
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_MEMBERS),
+                new StringType("test-player-id, kitchen,office"));
+
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/set_members"),
+                argThat(args -> "test-player-id".equals(args.get("target_player").getAsString())
+                        && "[\"office\"]".equals(args.get("player_ids_to_add").toString())
+                        && "[\"bath\"]".equals(args.get("player_ids_to_remove").toString())));
+    }
+
+    @Test
+    public void testGroupMembersCommandMatchingTheGroupSendsNothing() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.groupMembers = List.of("test-player-id", "kitchen");
+        t.handler.onPlayerUpdated(player);
+
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_GROUP_MEMBERS), new StringType("kitchen"));
+
+        verify(t.bridgeHandler, never()).sendCommand(eq("players/cmd/set_members"), any());
+    }
+
+    @Test
+    public void testThingFollowsTheIdOfThePlayerItWasMergedInto() {
+        TestSetup t = new TestSetup();
+        when(t.bridgeHandler.getQueue("merged-id")).thenReturn(createQueue("merged-id", false, "off"));
+        PlayerDto player = createTestPlayer(false);
+        player.playerId = "merged-id";
+        player.legacyIds = List.of("test-player-id");
+
+        t.handler.onPlayerUpdated(player);
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_POWER), OnOffType.ON);
+        t.handler.handleCommand(new ChannelUID(t.thing.getUID(), CHANNEL_SHUFFLE), OnOffType.ON);
+
+        verify(t.bridgeHandler).sendCommand(eq("players/cmd/power"),
+                argThat(args -> "merged-id".equals(args.get("player_id").getAsString())));
+        verify(t.bridgeHandler).sendCommand(eq("player_queues/shuffle"),
+                argThat(args -> "merged-id".equals(args.get("queue_id").getAsString())));
+
+        // The bridge still knows the thing's listener by the id it was set up with.
+        t.handler.dispose();
+        verify(t.bridgeHandler).unregisterPlayerListener("test-player-id");
+    }
+
+    @Test
+    public void testDisabledPlayerGoesOffline() {
+        TestSetup t = new TestSetup();
+        PlayerDto player = createTestPlayer(false);
+        player.enabled = false;
+        player.available = false;
+
+        t.handler.onPlayerUpdated(player);
+
+        verify(t.callback).statusUpdated(eq(t.thing), argThat(info -> info.getStatus() == ThingStatus.OFFLINE
+                && "@text/offline.player-disabled".equals(info.getDescription())));
     }
 }

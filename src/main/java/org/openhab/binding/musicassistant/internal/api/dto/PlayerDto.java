@@ -12,6 +12,8 @@
  */
 package org.openhab.binding.musicassistant.internal.api.dto;
 
+import java.util.List;
+
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
 
@@ -34,6 +36,30 @@ public class PlayerDto {
 
     public boolean enabled;
 
+    @SerializedName("hide_in_ui")
+    public boolean hideInUi;
+
+    // A web or app client that plays only for itself.
+    @SerializedName("private")
+    public boolean isPrivate;
+
+    // Ids of players MA merged into this one; it still answers to them.
+    @SerializedName("legacy_ids")
+    public List<String> legacyIds = List.of();
+
+    // This player first when it leads a sync group; the members of a group player.
+    @SerializedName("group_members")
+    public List<String> groupMembers = List.of();
+
+    @SerializedName("can_group_with")
+    public List<String> canGroupWith = List.of();
+
+    @SerializedName("synced_to")
+    public @Nullable String syncedTo;
+
+    @SerializedName("active_group")
+    public @Nullable String activeGroup;
+
     public @Nullable Boolean powered;
 
     @SerializedName("playback_state")
@@ -45,11 +71,9 @@ public class PlayerDto {
     @SerializedName("volume_muted")
     public @Nullable Boolean volumeMuted;
 
-    @SerializedName("elapsed_time")
-    public @Nullable Double elapsedTime;
-
-    @SerializedName("elapsed_time_last_updated")
-    public @Nullable Double elapsedTimeLastUpdated;
+    // A queue id when MA is playing; already resolved to the leader's source for synced/grouped players.
+    @SerializedName("active_source")
+    public @Nullable String activeSource;
 
     @SerializedName("current_media")
     public @Nullable PlayerMediaDto currentMedia;

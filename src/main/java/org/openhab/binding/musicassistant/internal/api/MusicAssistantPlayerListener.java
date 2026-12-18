@@ -42,20 +42,11 @@ public interface MusicAssistantPlayerListener {
     void onPlayerRemoved(String playerId);
 
     /**
-     * Called when a player's queue is updated.
+     * Called when any queue on the server is updated. Listeners ignore queues they are not playing from.
      *
      * @param queue the updated queue information
      */
     void onQueueUpdated(PlayerQueueDto queue);
-
-    /**
-     * Called when the server pushes a corrected/authoritative elapsed-time value for the queue,
-     * typically after a seek or position-jump correction. The value represents the elapsed time
-     * at the moment this event was received (i.e. "now").
-     *
-     * @param elapsedTime the elapsed time in seconds at the moment this event was received
-     */
-    void onQueueTimeUpdated(double elapsedTime);
 
     /**
      * Called when the bridge's library playlist list has been fetched or refreshed.

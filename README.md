@@ -16,6 +16,15 @@ Music Assistant servers are automatically discovered on the local network using 
 Once a server bridge is configured, its players are periodically discovered and appear as player things.
 The player ID is automatically populated during discovery.
 
+The inbox lists the players the Music Assistant UI shows for playback: enabled and not hidden, including ones that are offline for now.
+Players that only exist for a web browser or app client, and devices that do not play audio (displays, lights, remotes), are left out.
+A player leaves the inbox when Music Assistant removes, disables or hides it, or when Music Assistant has not listed it for 10 minutes.
+A player that is only offline stays, so an ignored inbox entry stays ignored.
+Any player can still be added manually by its player ID.
+
+When Music Assistant merges two players into one, a thing set up with the old player ID keeps working.
+Its `playerId` property shows the ID Music Assistant uses now.
+
 ## Binding Configuration
 
 This binding has no global configuration.
@@ -67,7 +76,7 @@ you want Music Assistant to play its short attention chime before spoken announc
 | Channel       | Type        | Read/Write | Description                                        |
 |---------------|-------------|------------|----------------------------------------------------|
 | power         | Switch      | RW         | Power state of the player                          |
-| volume        | Dimmer      | RW         | Volume level (0-100%)                              |
+| volume        | Dimmer      | RW         | Volume level (0-100%). INCREASE/DECREASE change it by the player's volume step in Music Assistant. |
 | mute          | Switch      | RW         | Mute state                                         |
 | control       | Player      | W          | Playback control (play/pause/next/previous)        |
 | stop          | Switch      | W          | Fully stops playback and releases the stream (send ON to trigger) |
@@ -89,12 +98,74 @@ you want Music Assistant to play its short attention chime before spoken announc
 | previousTrackArtist | String | R        | Artist of the track that played immediately before the current one |
 | previousTrackAlbum  | String | R        | Album of the track that played immediately before the current one |
 | playlist      | String      | W          | Play a playlist by name (searched against your library) or by URI. Offers a dynamic dropdown of your library playlists in the UI, in addition to accepting free text. |
+| groupLeader   | String      | RW         | Player this player plays along with; the player itself while it plays on its own. Offers a dropdown of the players it can join. |
+| groupMembers  | String      | RW         | Comma-separated IDs of the players grouped to this player. Send a list of player IDs to set the group. |
 
 `control` and `stop` are not interchangeable transport controls. `control`'s pause keeps the audio
 stream open for an instant resume from the same position. `stop` fully tears down the stream (queue
 position resets, buffers are released), letting the player - e.g. an AirPlay device - revert to
 whatever it was doing before Music Assistant took it over. Use `stop` for "release this player"
 automations (leaving home, end of day, etc.), and `control`'s pause/play for normal transport control.
+
+### Grouping
+
+Players play in sync when grouped, as in the Music Assistant UI.
+Select a player in `groupLeader` to join it, and select the player itself to leave the group it joined; a leader that selects itself keeps its group.
+From the leader's side, send `groupMembers` the full list of player IDs the group should have; an empty list ungroups them all.
+For a group player created in Music Assistant, `groupMembers` holds its members, and `groupLeader` is always the group player itself.
+Both channels show what Music Assistant reports, so a change shows once Music Assistant has made it.
+
+Playing something on a grouped player, with `playlist` or `playMedia`, follows the player's settings in Music Assistant: by default the player leaves the group to play it on its own.
+
+## Actions
+
+Player things have actions to browse and search Music Assistant and play what they find.
+
+| Action                                                  | Returns                  | Description |
+|---------------------------------------------------------|--------------------------|-------------|
+| `browse(path, limit, offset)`                           | `items`                  | Lists a folder. An empty path lists the top level. `limit` and `offset` page through large folders; the `..` entry counts as one of the items. |
+| `search(query, mediaTypes, limit, providers, playable)` | `items`                  | Searches the library and music providers. `mediaTypes` is a comma-separated list of the `type` values to return, such as `track,album`; empty searches all. `limit` applies per media type. `providers` limits the search to providers such as `spotify` or `pandora`, or `library` for Music Assistant's own library; empty searches all. `playable` set to `true` leaves out entries that are not `playable`. |
+| `playMedia(uri, option)`                                | `true` if MA accepted it | Plays an item on the player. `option` is `play`, `replace`, `next`, `replace_next` or `add`; empty uses the default for the media type. |
+
+`browse(path)`, `search(query)`, `search(query, mediaTypes, limit)`, `search(query, mediaTypes, limit, providers)` and `playMedia(uri)` are shorter forms for scripts.
+
+The actions wait for Music Assistant's answer, so the rule that calls them waits too: up to 30 seconds for `browse` and `search`, and for `playMedia` until playback starts, up to 60 seconds.
+If `playMedia` runs out of time it returns `false`, even though Music Assistant may still start playing.
+When a call fails, for example while the server is offline, `items` is empty and `playMedia` returns `false`; the log says why.
+
+Music Assistant servers before 2.10 search every provider, and servers before 2.11 list whole folders.
+For those the binding applies `providers`, `limit` and `offset` to what the server returns.
+
+Each entry in `items` has:
+
+| Field      | Description |
+|------------|-------------|
+| `name`     | Display name. |
+| `type`     | Media type, such as `folder`, `artist`, `album`, `track`, `playlist` or `radio`. |
+| `uri`      | Pass to `playMedia`. |
+| `path`     | Folders only. Pass to `browse` to list the folder. The `..` entry leads back up. |
+| `playable` | Whether `playMedia` can play it: Music Assistant can play it, and a provider Music Assistant has loaded has it available. Most folders can't be played, but some can, such as a provider's new releases. |
+| `image`    | Artwork URL, if any. Images only Music Assistant can read come through its image proxy, at the base URL set in Music Assistant's web server settings. |
+| `artist`   | Artists, for tracks and albums. |
+
+The actions also work over the REST API.
+`GET /rest/actions/<thingUID>` lists them with their UIDs, which end in a hash of the action's signature (`#` is `%23` in a URL):
+
+```shell
+curl -X POST -H "Authorization: Bearer <api token>" -H "Content-Type: application/json" \
+  -d '{"path": ""}' \
+  "http://openhab:8080/rest/actions/musicassistant:player:myserver:kitchen/musicassistant.browse%232b32f4ebce41d3bd03ece6cf697b7299"
+```
+
+In a JavaScript rule:
+
+```javascript
+const ma = actions.thingActions("musicassistant", "musicassistant:player:myserver:kitchen");
+const playlist = ma.search("Morning Coffee", "playlist", 1).get("items")[0];
+if (playlist) {
+    ma.playMedia(playlist.get("uri"), "replace");
+}
+```
 
 ## Full Example
 

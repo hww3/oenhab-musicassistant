@@ -15,18 +15,23 @@ package org.openhab.binding.musicassistant.internal.handler;
 import static org.openhab.binding.musicassistant.internal.MusicAssistantBindingConstants.*;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.openhab.binding.musicassistant.internal.action.MusicAssistantActions;
 import org.openhab.binding.musicassistant.internal.api.MusicAssistantPlayerListener;
 import org.openhab.binding.musicassistant.internal.api.dto.DeviceInfoDto;
 import org.openhab.binding.musicassistant.internal.api.dto.ItemMappingDto;
@@ -43,6 +48,7 @@ import org.openhab.binding.musicassistant.internal.provider.MusicAssistantDynami
 import org.openhab.core.audio.AudioHTTPServer;
 import org.openhab.core.io.net.http.HttpUtil;
 import org.openhab.core.library.types.DecimalType;
+import org.openhab.core.library.types.IncreaseDecreaseType;
 import org.openhab.core.library.types.NextPreviousType;
 import org.openhab.core.library.types.OnOffType;
 import org.openhab.core.library.types.PercentType;
@@ -57,6 +63,7 @@ import org.openhab.core.thing.ChannelUID;
 import org.openhab.core.thing.Thing;
 import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingStatusDetail;
+import org.openhab.core.thing.ThingStatusInfo;
 import org.openhab.core.thing.binding.BaseThingHandler;
 import org.openhab.core.thing.binding.ThingHandlerService;
 import org.openhab.core.types.Command;
@@ -87,23 +94,32 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
     private static final long MAX_ALBUM_ART_SIZE_BYTES = 500_000;
 
     private final Logger logger = LoggerFactory.getLogger(MusicAssistantPlayerHandler.class);
+    // Last state sent per channel, replayed on REFRESH for items linked after the update.
+    private final Map<String, State> stateCache = new ConcurrentHashMap<>();
     private final MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider;
     private final AudioHTTPServer audioHTTPServer;
-    private final @Nullable String callbackUrl;
 
-    private String playerId = "";
-    private @Nullable MusicAssistantBridgeHandler bridgeHandler;
+    // The id the thing is configured with, which the bridge knows its listener by.
+    private String configuredPlayerId = "";
+    // The id MA reports now; differs from the configured one once MA merged the player into another.
+    private volatile String playerId = "";
+    private volatile List<String> groupMembers = List.of();
+    // The members last asked for with the groupMembers channel.
+    private volatile Set<String> requestedMembers = Set.of();
+    // Who this player follows; the player itself when it plays on its own.
+    private volatile String groupLeader = "";
+    private volatile boolean isGroupPlayer;
+    private volatile @Nullable MusicAssistantBridgeHandler bridgeHandler;
     private @Nullable PercentType cachedVolume;
     private @Nullable String lastFetchedImageUrl;
-    private double baseElapsedTime;
-    private double baseElapsedTimeLastUpdated;
-    private boolean elapsedTimeAnchorValid;
+    // Player's active source as last reported; null until the first update.
+    private @Nullable String activeSource;
+    private volatile @Nullable Double elapsedAnchor;
+    // Server clock time of elapsedAnchor, in seconds since epoch.
+    private volatile double elapsedAnchorTime;
+    private volatile boolean playing;
     private @Nullable ScheduledFuture<?> elapsedTickFuture;
-    private boolean lastKnownPlaying;
-    // Once any queue-level elapsed time has been observed, it must always take priority over
-    // Player.elapsed_time (see PlayerQueueDto.elapsedTime for why), so player_updated events
-    // stop rebasing from the player-level field from that point on.
-    private boolean queueElapsedTimeAvailable;
+    private final Object tickerLock = new Object();
     // Cached so CHANNEL_SEEK commands can clamp to the track length without depending on
     // handleCommand having access to the last PlayerDto.
     private @Nullable Integer currentTrackDuration;
@@ -113,62 +129,88 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
     private @Nullable PlayerMediaDto lastMedia;
 
     public MusicAssistantPlayerHandler(Thing thing,
-            MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider, AudioHTTPServer audioHTTPServer,
-            @Nullable String callbackUrl) {
+            MusicAssistantDynamicStateDescriptionProvider stateDescriptionProvider, AudioHTTPServer audioHTTPServer) {
         super(thing);
         this.stateDescriptionProvider = stateDescriptionProvider;
         this.audioHTTPServer = audioHTTPServer;
-        this.callbackUrl = callbackUrl;
     }
 
     @Override
     public void initialize() {
         MusicAssistantPlayerConfiguration config = getConfigAs(MusicAssistantPlayerConfiguration.class);
+        this.configuredPlayerId = config.playerId;
         this.playerId = config.playerId;
+        this.groupMembers = List.of();
+        this.requestedMembers = Set.of();
+        this.groupLeader = "";
+        this.isGroupPlayer = false;
+        this.activeSource = null;
 
         if (playerId.isBlank()) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
-                    "@text/offline.conf-error.missing-player-id");
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.conf-error.missing-player-id");
             return;
         }
 
         Bridge bridge = getBridge();
         if (bridge == null || !(bridge.getHandler() instanceof MusicAssistantBridgeHandler handler)) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.BRIDGE_UNINITIALIZED);
+            updateStatus(ThingStatusDetail.BRIDGE_OFFLINE);
             return;
         }
 
         this.bridgeHandler = handler;
+        // CHANNEL_STOP is a momentary trigger with autoUpdatePolicy=veto, so nothing else
+        // ever pushes an initial value - without this, the item shows whatever was last
+        // persisted (e.g. stale ON from before this channel became a pure trigger) forever.
+        updateState(CHANNEL_STOP, OnOffType.OFF);
         handler.registerPlayerListener(playerId, this);
-
-        // Set initial status based on bridge status AND whether this player is known to the bridge
-        if (bridge.getStatus() == ThingStatus.ONLINE && handler.getPlayerRegistry().containsKey(playerId)) {
-            updateStatus(ThingStatus.ONLINE);
-            // CHANNEL_STOP is a momentary trigger with autoUpdatePolicy=veto, so nothing else
-            // ever pushes an initial value - without this, the item shows whatever was last
-            // persisted (e.g. stale ON from before this channel became a pure trigger) forever.
-            updateState(CHANNEL_STOP, OnOffType.OFF);
-        } else if (bridge.getStatus() != ThingStatus.ONLINE) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.BRIDGE_OFFLINE);
-        } else {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.GONE, "@text/offline.player-unavailable");
-        }
+        updateThingStatus(handler.findPlayer(playerId));
     }
 
     @Override
     public void dispose() {
-        stopElapsedTicker();
-
         MusicAssistantBridgeHandler handler = bridgeHandler;
         if (handler != null) {
-            handler.unregisterPlayerListener(playerId);
+            handler.unregisterPlayerListener(configuredPlayerId);
+        }
+        synchronized (tickerLock) {
+            // An update already on its way can't start the ticker again once this is cleared.
             bridgeHandler = null;
+            stopElapsedTicker();
+        }
+        stateCache.clear();
+    }
+
+    @Override
+    public void bridgeStatusChanged(ThingStatusInfo bridgeStatusInfo) {
+        MusicAssistantBridgeHandler handler = bridgeHandler;
+        if (handler == null) {
+            // The bridge was not set up yet when this player was.
+            if (bridgeStatusInfo.getStatus() == ThingStatus.ONLINE) {
+                initialize();
+            }
+            return;
+        }
+        updateThingStatus(handler.findPlayer(playerId));
+    }
+
+    private void updateThingStatus(@Nullable PlayerDto player) {
+        Bridge bridge = getBridge();
+        if (bridge == null || bridge.getStatus() != ThingStatus.ONLINE) {
+            updateStatus(ThingStatusDetail.BRIDGE_OFFLINE);
+        } else if (player == null) {
+            updateStatus(ThingStatusDetail.GONE, "@text/offline.player-unavailable");
+        } else if (!player.enabled) {
+            updateStatus(ThingStatus.OFFLINE, "@text/offline.player-disabled");
+        } else if (player.available) {
+            updateStatus(ThingStatus.ONLINE);
+        } else {
+            updateStatus(ThingStatus.OFFLINE, "@text/offline.player-unavailable");
         }
     }
 
     @Override
     public Collection<Class<? extends ThingHandlerService>> getServices() {
-        return Set.of(MusicAssistantAudioSink.class);
+        return Set.of(MusicAssistantAudioSink.class, MusicAssistantActions.class);
     }
 
     public String getPlayerId() {
@@ -185,13 +227,7 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
 
     public @Nullable String getCallbackUrl() {
         MusicAssistantBridgeHandler handler = bridgeHandler;
-        if (handler != null) {
-            String configured = handler.getCallbackUrl();
-            if (configured != null) {
-                return configured;
-            }
-        }
-        return callbackUrl;
+        return handler != null ? handler.getCallbackUrl() : null;
     }
 
     public @Nullable PercentType getPlayerVolume() {
@@ -199,9 +235,26 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
     }
 
     @Override
+    protected void updateState(String channelID, State state) {
+        stateCache.put(channelID, state);
+        super.updateState(channelID, state);
+    }
+
+    @Override
     public void handleCommand(ChannelUID channelUID, Command command) {
         if (command instanceof RefreshType) {
-            return; // State updates come from events
+            String refreshedId = channelUID.getIdWithoutGroup();
+            if (CHANNEL_ELAPSED.equals(refreshedId)) {
+                // The ticker only runs while elapsed is linked.
+                updateElapsedTicker();
+                updateElapsedTimeChannel();
+            } else {
+                State cached = stateCache.get(refreshedId);
+                if (cached != null) {
+                    super.updateState(refreshedId, cached);
+                }
+            }
+            return;
         }
 
         MusicAssistantBridgeHandler handler = bridgeHandler;
@@ -224,6 +277,11 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
                 if (command instanceof PercentType percent) {
                     args.addProperty("volume_level", percent.intValue());
                     sendCommandLogged(handler, "players/cmd/volume_set", args);
+                } else if (command instanceof IncreaseDecreaseType step) {
+                    // MA steps by the volume step set for the player.
+                    sendCommandLogged(handler,
+                            step == IncreaseDecreaseType.INCREASE ? "players/cmd/volume_up" : "players/cmd/volume_down",
+                            args);
                 }
                 break;
             case CHANNEL_MUTE:
@@ -250,8 +308,13 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
                 break;
             case CHANNEL_SHUFFLE:
                 if (command instanceof OnOffType onOff) {
+                    String queueId = activeQueueId(handler);
+                    if (queueId == null) {
+                        logger.debug("Ignoring shuffle for player {}: no active queue", playerId);
+                        break;
+                    }
                     JsonObject queueArgs = new JsonObject();
-                    queueArgs.addProperty("queue_id", playerId);
+                    queueArgs.addProperty("queue_id", queueId);
                     // MA's set_shuffle() binds kwargs by name against its own signature
                     // (queue_id, shuffle_enabled) - an unrecognized key like "enabled" is
                     // silently dropped rather than erroring, so the arg name must match exactly.
@@ -261,8 +324,13 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
                 break;
             case CHANNEL_REPEAT:
                 if (command instanceof StringType str) {
+                    String queueId = activeQueueId(handler);
+                    if (queueId == null) {
+                        logger.debug("Ignoring repeat for player {}: no active queue", playerId);
+                        break;
+                    }
                     JsonObject queueArgs = new JsonObject();
-                    queueArgs.addProperty("queue_id", playerId);
+                    queueArgs.addProperty("queue_id", queueId);
                     queueArgs.addProperty("repeat_mode", str.toString());
                     sendCommandLogged(handler, "player_queues/repeat", queueArgs);
                 }
@@ -294,14 +362,36 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
                 }
                 if (requestedSeconds != null) {
                     double clampedSeconds = clampSeekPosition(requestedSeconds);
-                    JsonObject queueArgs = new JsonObject();
-                    queueArgs.addProperty("queue_id", playerId);
-                    queueArgs.addProperty("position", (int) Math.round(clampedSeconds));
-                    sendCommandLogged(handler, "player_queues/seek", queueArgs);
-                    // Rebase immediately instead of waiting for the server's confirming
-                    // queue_time_updated event: without this, the ticker keeps interpolating
-                    // from the pre-seek anchor for the entire round-trip.
-                    rebaseElapsedTime(clampedSeconds, System.currentTimeMillis() / 1000.0, lastKnownPlaying);
+                    // The server routes a player seek to whatever the player is playing from.
+                    args.addProperty("position", (int) Math.round(clampedSeconds));
+                    sendCommandLogged(handler, "players/cmd/seek", args);
+                    // Show the new position now rather than after the server's next update.
+                    elapsedAnchor = clampedSeconds;
+                    elapsedAnchorTime = serverNow();
+                    updateElapsedTimeChannel();
+                }
+                break;
+            case CHANNEL_GROUP_LEADER:
+                if (command instanceof StringType str) {
+                    String leader = str.toString().trim();
+                    String following = groupLeader;
+                    if (isGroupPlayer) {
+                        // Ungrouping a group player would stop all of its members.
+                        logger.debug("Ignoring group leader for group player {}", playerId);
+                    } else if (leader.isEmpty() || leader.equals(playerId)) {
+                        // A leader leaving would hand its group to a member, so only a follower leaves.
+                        if (!following.isEmpty() && !following.equals(playerId)) {
+                            sendCommandLogged(handler, "players/cmd/ungroup", args);
+                        }
+                    } else if (!leader.equals(following)) {
+                        args.addProperty("target_player", leader);
+                        sendCommandLogged(handler, "players/cmd/group", args);
+                    }
+                }
+                break;
+            case CHANNEL_GROUP_MEMBERS:
+                if (command instanceof StringType str) {
+                    setGroupMembers(handler, str.toString());
                 }
                 break;
             default:
@@ -322,14 +412,66 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
         });
     }
 
+    // set_members takes the players to add and to remove, not the whole group.
+    private void setGroupMembers(MusicAssistantBridgeHandler handler, String value) {
+        String self = playerId;
+        Set<String> wanted = Arrays.stream(value.split(",")).map(String::trim)
+                .filter(id -> !id.isEmpty() && !id.equals(self)).collect(Collectors.toCollection(LinkedHashSet::new));
+        List<String> current = groupMembers.stream().filter(id -> !id.equals(self)).toList();
+        // The reported group may not show the last change yet, so also take out what that change added.
+        // MA skips removing a player that is not in the group.
+        Set<String> previous = new LinkedHashSet<>(current);
+        previous.addAll(requestedMembers);
+        requestedMembers = Set.copyOf(wanted);
+
+        JsonArray toAdd = new JsonArray();
+        wanted.stream().filter(id -> !current.contains(id)).forEach(toAdd::add);
+        JsonArray toRemove = new JsonArray();
+        previous.stream().filter(id -> !wanted.contains(id)).forEach(toRemove::add);
+        if (toAdd.isEmpty() && toRemove.isEmpty()) {
+            return;
+        }
+
+        JsonObject args = new JsonObject();
+        args.addProperty("target_player", self);
+        args.add("player_ids_to_add", toAdd);
+        args.add("player_ids_to_remove", toRemove);
+        sendCommandLogged(handler, "players/cmd/set_members", args);
+    }
+
     private void playPlaylistUri(MusicAssistantBridgeHandler handler, String uri) {
-        JsonObject playArgs = new JsonObject();
-        playArgs.addProperty("queue_id", playerId);
-        playArgs.addProperty("media", uri);
         // Explicit, rather than relying on the server's per-media-type default: correct for
         // playlists today, but this makes the binding's behavior independent of that default.
-        playArgs.addProperty("option", "play");
-        sendCommandLogged(handler, "player_queues/play_media", playArgs);
+        playMedia(handler, uri, "play").exceptionally(err -> {
+            logger.warn("Playing {} failed for player {}: {}", uri, playerId, err.getMessage());
+            return JsonNull.INSTANCE;
+        });
+    }
+
+    /**
+     * Plays a media URI on this player.
+     *
+     * @param option one of MA's queue options (play, replace, next, replace_next, add), or null for the
+     *            server's default for the media type
+     */
+    public CompletableFuture<JsonElement> playMedia(String uri, @Nullable String option) {
+        MusicAssistantBridgeHandler handler = bridgeHandler;
+        if (handler == null) {
+            return CompletableFuture.failedFuture(new IllegalStateException("Player is not initialized"));
+        }
+        return playMedia(handler, uri, option);
+    }
+
+    // MA picks the queue itself: a player in a group either plays to the group or leaves it, as set up in MA.
+    private CompletableFuture<JsonElement> playMedia(MusicAssistantBridgeHandler handler, String uri,
+            @Nullable String option) {
+        JsonObject args = new JsonObject();
+        args.addProperty("queue_id", playerId);
+        args.addProperty("media", uri);
+        if (option != null) {
+            args.addProperty("option", option);
+        }
+        return handler.sendCommand("player_queues/play_media", args);
     }
 
     private void resolvePlaylistByNameThenPlay(MusicAssistantBridgeHandler handler, String name) {
@@ -404,6 +546,11 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
 
     @Override
     public void onPlayerUpdated(PlayerDto player) {
+        if (!player.playerId.equals(playerId)) {
+            logger.debug("Player {} is now known to Music Assistant as {}", configuredPlayerId, player.playerId);
+            playerId = player.playerId;
+        }
+
         // Set thing properties from player metadata (only on first update or if changed)
         Map<String, String> properties = new HashMap<>();
         properties.put(PROPERTY_PLAYER_ID, player.playerId);
@@ -435,15 +582,10 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
             updateState(CHANNEL_VOLUME, UnDefType.UNDEF);
         }
 
-        // Update mute channel. Some player providers only support a "fake" mute (simulated by
-        // setting the volume to zero), and Music Assistant's own volume_muted flag can be left
-        // stale relative to the actual audio output for those providers. Treat a volume level of
-        // zero as an additional, authoritative signal for "muted" rather than relying solely on
-        // the flag.
+        // MA tracks its own fake mute (volume parked at 0), so volume_muted is accurate for every player.
         Boolean volumeMuted = player.volumeMuted;
-        boolean silentByVolume = volumeLevel != null && volumeLevel == 0;
-        if (volumeMuted != null || silentByVolume) {
-            updateState(CHANNEL_MUTE, OnOffType.from(silentByVolume || Boolean.TRUE.equals(volumeMuted)));
+        if (volumeMuted != null) {
+            updateState(CHANNEL_MUTE, OnOffType.from(volumeMuted));
         } else {
             updateState(CHANNEL_MUTE, UnDefType.UNDEF);
         }
@@ -454,8 +596,7 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
         // Update control channel based on playback state. Idle/stopped status is already fully
         // covered by CHANNEL_STATE above, so CHANNEL_STOP itself stays a pure momentary trigger
         // (see handleCommand) rather than duplicating that status.
-        boolean isPlaying = "playing".equals(player.playbackState);
-        lastKnownPlaying = isPlaying;
+        playing = "playing".equals(player.playbackState);
         switch (player.playbackState) {
             case "playing":
                 updateState(CHANNEL_CONTROL, PlayPauseType.PLAY);
@@ -467,13 +608,7 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
                 break;
         }
 
-        // Player.elapsed_time is the player's raw stream position, which during flow-mode/gapless
-        // playback is cumulative across tracks and never resets at track boundaries. Once queue-level
-        // elapsed time has been observed (see onQueueUpdated/onQueueTimeUpdated), it is the correct,
-        // per-track source and this must stop overwriting it with the player-level value.
-        if (!queueElapsedTimeAvailable) {
-            rebaseElapsedTime(player.elapsedTime, player.elapsedTimeLastUpdated, isPlaying);
-        }
+        updateActiveSource(player);
 
         // Update current media channels
         PlayerMediaDto media = player.currentMedia;
@@ -531,25 +666,106 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
                 updateState(CHANNEL_DURATION, UnDefType.UNDEF);
             }
         }
+        updateElapsedAnchor(media);
+        updateGroupChannels(player);
 
-        // Update thing status
-        if (player.available) {
-            updateStatus(ThingStatus.ONLINE);
-        } else {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.NONE, "@text/offline.player-unavailable");
+        updateThingStatus(player);
+    }
+
+    private void updateGroupChannels(PlayerDto player) {
+        groupMembers = List.copyOf(player.groupMembers);
+        updateState(CHANNEL_GROUP_MEMBERS, new StringType(String.join(",", player.groupMembers)));
+
+        // The player itself stands for "not following anyone".
+        String leader = player.playerId;
+        String activeGroup = player.activeGroup;
+        String syncedTo = player.syncedTo;
+        if (activeGroup != null && !activeGroup.isBlank()) {
+            leader = activeGroup;
+        } else if (syncedTo != null && !syncedTo.isBlank()) {
+            leader = syncedTo;
         }
+        groupLeader = leader;
+        isGroupPlayer = PLAYER_TYPE_GROUP.equals(player.type);
+        updateState(CHANNEL_GROUP_LEADER, new StringType(leader));
+        stateDescriptionProvider.setStateOptions(new ChannelUID(getThing().getUID(), CHANNEL_GROUP_LEADER),
+                groupLeaderOptions(player, leader));
+    }
+
+    // The player itself first, then the players it can join (and the one it follows), by name.
+    private List<StateOption> groupLeaderOptions(PlayerDto player, String leader) {
+        MusicAssistantBridgeHandler handler = bridgeHandler;
+        Map<String, String> others = new HashMap<>();
+        // A group player does not join others; the players it lists are the ones it can take in.
+        if (handler != null && !PLAYER_TYPE_GROUP.equals(player.type)) {
+            for (String id : player.canGroupWith) {
+                PlayerDto other = handler.findPlayer(id);
+                if (other != null) {
+                    others.put(other.playerId, displayName(other));
+                } else {
+                    // Older servers name a whole provider when all of its players can group.
+                    handler.getPlayerRegistry().values().stream().filter(p -> p.provider.equals(id))
+                            .forEach(p -> others.put(p.playerId, displayName(p)));
+                }
+            }
+            PlayerDto current = handler.findPlayer(leader);
+            others.put(leader, current != null ? displayName(current) : leader);
+        }
+        others.remove(player.playerId);
+
+        List<StateOption> options = new ArrayList<>();
+        options.add(new StateOption(player.playerId, displayName(player)));
+        others.entrySet().stream().sorted(Map.Entry.comparingByValue())
+                .forEach(e -> options.add(new StateOption(e.getKey(), e.getValue())));
+        return options;
+    }
+
+    private static String displayName(PlayerDto player) {
+        return player.name.isBlank() ? player.playerId : player.name;
     }
 
     @Override
     public void onQueueUpdated(PlayerQueueDto queue) {
+        if (queue.queueId.equals(currentSource())) {
+            updateQueueChannels(queue);
+        }
+    }
+
+    private void updateActiveSource(PlayerDto player) {
+        String reported = player.activeSource;
+        String source = reported != null && !reported.isBlank() ? reported : playerId;
+        if (source.equals(activeSource)) {
+            return;
+        }
+        activeSource = source;
+
+        MusicAssistantBridgeHandler handler = bridgeHandler;
+        PlayerQueueDto queue = handler != null ? handler.getQueue(source) : null;
+        if (queue != null) {
+            updateQueueChannels(queue);
+        } else {
+            updateState(CHANNEL_SHUFFLE, UnDefType.UNDEF);
+            updateState(CHANNEL_REPEAT, UnDefType.UNDEF);
+            updateState(CHANNEL_NEXT_TRACK_TITLE, UnDefType.UNDEF);
+            updateState(CHANNEL_NEXT_TRACK_ARTIST, UnDefType.UNDEF);
+            updateState(CHANNEL_NEXT_TRACK_ALBUM, UnDefType.UNDEF);
+        }
+    }
+
+    private String currentSource() {
+        String source = activeSource;
+        return source != null ? source : playerId;
+    }
+
+    // Null when the player plays something other than an MA queue, such as a line-in or app source.
+    private @Nullable String activeQueueId(MusicAssistantBridgeHandler handler) {
+        String source = currentSource();
+        return handler.getQueue(source) != null ? source : null;
+    }
+
+    private void updateQueueChannels(PlayerQueueDto queue) {
         updateState(CHANNEL_SHUFFLE, OnOffType.from(queue.shuffleEnabled));
         updateState(CHANNEL_REPEAT, new StringType(queue.repeatMode));
-
-        Double queueElapsedTime = queue.elapsedTime;
-        if (queueElapsedTime != null) {
-            queueElapsedTimeAvailable = true;
-            rebaseElapsedTime(queueElapsedTime, queue.elapsedTimeLastUpdated, lastKnownPlaying);
-        }
 
         QueueItemDto nextItem = queue.nextItem;
         TrackDto nextTrack = nextItem != null ? nextItem.mediaItem : null;
@@ -580,18 +796,6 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
     }
 
     @Override
-    public void onQueueTimeUpdated(double elapsedTime) {
-        // The server just computed this value "now" - rebase using the current wall-clock time
-        // as the timestamp. We don't know the current playback state from this event alone, so
-        // preserve whatever ticking state is already active (don't stop/start the ticker here).
-        queueElapsedTimeAvailable = true;
-        baseElapsedTime = elapsedTime;
-        baseElapsedTimeLastUpdated = System.currentTimeMillis() / 1000.0;
-        elapsedTimeAnchorValid = true;
-        updateElapsedTimeChannel();
-    }
-
-    @Override
     public void onPlaylistsUpdated(List<PlaylistDto> playlists) {
         List<StateOption> options = new ArrayList<>();
         for (PlaylistDto playlist : playlists) {
@@ -606,66 +810,72 @@ public class MusicAssistantPlayerHandler extends BaseThingHandler implements Mus
 
     @Override
     public void onPlayerRemoved(String playerId) {
-        updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.GONE);
+        updateStatus(ThingStatusDetail.GONE);
     }
 
-    private void rebaseElapsedTime(@Nullable Double elapsedTime, @Nullable Double elapsedTimeLastUpdated,
-            boolean isPlaying) {
-        if (elapsedTime == null) {
-            stopElapsedTicker();
-            elapsedTimeAnchorValid = false;
-            updateState(CHANNEL_ELAPSED, UnDefType.UNDEF);
-            return;
+    // current_media carries a per-track position even for synced/grouped players and flow-mode playback.
+    private void updateElapsedAnchor(@Nullable PlayerMediaDto media) {
+        Double elapsed = media != null ? media.elapsedTime : null;
+        if (media != null && elapsed != null) {
+            Double updatedAt = media.elapsedTimeLastUpdated;
+            elapsedAnchorTime = updatedAt != null ? updatedAt : serverNow();
         }
+        elapsedAnchor = elapsed;
+        updateElapsedTicker();
+        updateElapsedTimeChannel();
+    }
 
-        baseElapsedTime = elapsedTime;
-        baseElapsedTimeLastUpdated = elapsedTimeLastUpdated != null ? elapsedTimeLastUpdated
-                : System.currentTimeMillis() / 1000.0;
-        elapsedTimeAnchorValid = true;
-
-        if (isPlaying) {
+    private void updateElapsedTicker() {
+        if (playing && elapsedAnchor != null && isLinked(CHANNEL_ELAPSED)) {
             startElapsedTicker();
         } else {
             stopElapsedTicker();
         }
-
-        updateElapsedTimeChannel();
     }
 
     private void updateElapsedTimeChannel() {
-        if (!elapsedTimeAnchorValid) {
+        Double anchor = elapsedAnchor;
+        if (anchor == null) {
+            updateState(CHANNEL_ELAPSED, UnDefType.UNDEF);
             return;
         }
-
-        double now = System.currentTimeMillis() / 1000.0;
-        ScheduledFuture<?> tickFuture = elapsedTickFuture;
-        boolean isTicking = tickFuture != null && !tickFuture.isDone();
-        double interpolated = isTicking ? baseElapsedTime + (now - baseElapsedTimeLastUpdated) : baseElapsedTime;
-        updateState(CHANNEL_ELAPSED, new QuantityType<>(Math.max(0, interpolated), Units.SECOND));
+        double elapsed = playing ? anchor + serverNow() - elapsedAnchorTime : anchor;
+        updateState(CHANNEL_ELAPSED, new QuantityType<>(Math.max(0, Math.round(elapsed)), Units.SECOND));
     }
 
-    private void startElapsedTicker() {
-        ScheduledFuture<?> tickFuture = elapsedTickFuture;
-        if (tickFuture != null && !tickFuture.isDone()) {
-            return;
-        }
+    private double serverNow() {
+        MusicAssistantBridgeHandler handler = bridgeHandler;
+        double offset = handler != null ? handler.getServerTimeOffset() : 0;
+        return System.currentTimeMillis() / 1000.0 + offset;
+    }
 
-        elapsedTickFuture = scheduler.scheduleWithFixedDelay(() -> {
-            try {
-                updateElapsedTimeChannel();
-            } catch (Exception e) {
-                // A ScheduledExecutorService permanently suppresses further executions of a periodic
-                // task after any uncaught exception, so this must never be allowed to propagate.
-                logger.warn("Error updating elapsed time for player '{}': {}", playerId, e.getMessage(), e);
+    // Started from refreshes and from server updates, which run on different threads.
+    private void startElapsedTicker() {
+        synchronized (tickerLock) {
+            ScheduledFuture<?> tickFuture = elapsedTickFuture;
+            if (bridgeHandler == null || (tickFuture != null && !tickFuture.isDone())) {
+                return;
             }
-        }, ELAPSED_TICK_INTERVAL_SECONDS, ELAPSED_TICK_INTERVAL_SECONDS, TimeUnit.SECONDS);
+
+            elapsedTickFuture = scheduler.scheduleWithFixedDelay(() -> {
+                try {
+                    updateElapsedTimeChannel();
+                } catch (Exception e) {
+                    // A ScheduledExecutorService permanently suppresses further executions of a periodic
+                    // task after any uncaught exception, so this must never be allowed to propagate.
+                    logger.warn("Error updating elapsed time for player '{}': {}", playerId, e.getMessage(), e);
+                }
+            }, ELAPSED_TICK_INTERVAL_SECONDS, ELAPSED_TICK_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        }
     }
 
     private void stopElapsedTicker() {
-        ScheduledFuture<?> tickFuture = elapsedTickFuture;
-        if (tickFuture != null) {
-            tickFuture.cancel(true);
-            elapsedTickFuture = null;
+        synchronized (tickerLock) {
+            ScheduledFuture<?> tickFuture = elapsedTickFuture;
+            if (tickFuture != null) {
+                tickFuture.cancel(true);
+                elapsedTickFuture = null;
+            }
         }
     }
 

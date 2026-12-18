@@ -33,6 +33,8 @@ public class MusicAssistantBindingConstants {
     // Discovery
     public static final String SERVICE_TYPE = "_mass._tcp.local.";
     public static final int MIN_SUPPORTED_SCHEMA_VERSION = 28;
+    // Schema the binding was tested against; a server whose minimum is higher no longer speaks it.
+    public static final int API_SCHEMA_VERSION = 128;
     // Sentinel error_code for a locally-synthesized apiResponse error frame (the request could not
     // be sent at all - not connected, malformed JSON, etc.) so a client watching apiResponse can
     // tell "this will never get a real MA response" apart from a genuine MA-side error. Real MA
@@ -63,6 +65,8 @@ public class MusicAssistantBindingConstants {
     public static final String CHANNEL_PREVIOUS_TRACK_ARTIST = "previousTrackArtist";
     public static final String CHANNEL_PREVIOUS_TRACK_ALBUM = "previousTrackAlbum";
     public static final String CHANNEL_PLAYLIST = "playlist";
+    public static final String CHANNEL_GROUP_LEADER = "groupLeader";
+    public static final String CHANNEL_GROUP_MEMBERS = "groupMembers";
 
     // Bridge Channels
     public static final String CHANNEL_STATUS = "status";
@@ -72,9 +76,13 @@ public class MusicAssistantBindingConstants {
     public static final String CHANNEL_API_RESPONSE = "apiResponse";
 
     // Thing Properties
+    public static final String PROPERTY_SERVER_ID = "serverId";
     public static final String PROPERTY_PLAYER_ID = "playerId";
     public static final String PROPERTY_PROVIDER = "provider";
     public static final String PROPERTY_PLAYER_TYPE = "playerType";
+
+    // Player type of a group player created in Music Assistant
+    public static final String PLAYER_TYPE_GROUP = "group";
     public static final String PROPERTY_MODEL = "model";
     public static final String PROPERTY_MANUFACTURER = "manufacturer";
 }

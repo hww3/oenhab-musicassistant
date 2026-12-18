@@ -37,4 +37,11 @@ public class PlayerMediaDto {
     public @Nullable String imageUrl;
 
     public @Nullable Integer duration;
+
+    @SerializedName("elapsed_time")
+    public @Nullable Double elapsedTime;
+
+    // Server clock, seconds since epoch.
+    @SerializedName("elapsed_time_last_updated")
+    public @Nullable Double elapsedTimeLastUpdated;
 }

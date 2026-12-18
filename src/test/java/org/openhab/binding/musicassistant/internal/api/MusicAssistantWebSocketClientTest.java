@@ -13,20 +13,41 @@
 package org.openhab.binding.musicassistant.internal.api;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.eclipse.jetty.websocket.api.Callback;
+import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.openhab.binding.musicassistant.internal.api.dto.EventMessageDto;
 import org.openhab.binding.musicassistant.internal.api.dto.ServerInfoMessageDto;
 
@@ -46,7 +67,7 @@ public class MusicAssistantWebSocketClientTest {
 
     private static MusicAssistantWebSocketClient createClient() {
         WebSocketClient wsClient = mock(WebSocketClient.class);
-        return new MusicAssistantWebSocketClient(wsClient, Executors.newSingleThreadScheduledExecutor(), "test-token");
+        return new MusicAssistantWebSocketClient(wsClient, Executors.newSingleThreadScheduledExecutor());
     }
 
     @BeforeEach
@@ -141,6 +162,152 @@ public class MusicAssistantWebSocketClientTest {
 
         assertTrue(future.isDone());
         assertTrue(future.isCompletedExceptionally());
+    }
+
+    @Test
+    public void testErrorResultCarriesServerErrorCode() throws IOException {
+        CompletableFuture<JsonElement> future = new CompletableFuture<>();
+        client.getPendingCommands().put("test-msg-id", future);
+
+        client.onWebSocketText(loadFixture("auth_error.json"));
+
+        ExecutionException e = assertThrows(ExecutionException.class, future::get);
+        MusicAssistantCommandException cause = assertInstanceOf(MusicAssistantCommandException.class, e.getCause());
+        assertEquals(23, cause.getErrorCode());
+    }
+
+    @Test
+    public void testSendCommandTimesOutWithoutReply() {
+        Session session = mock(Session.class);
+        when(session.isOpen()).thenReturn(true);
+        client.onWebSocketOpen(session);
+
+        CompletableFuture<JsonElement> future = client.sendCommand("players/all", null, Duration.ofMillis(50));
+
+        ExecutionException e = assertThrows(ExecutionException.class, () -> future.get(5, TimeUnit.SECONDS));
+        assertInstanceOf(TimeoutException.class, e.getCause());
+        assertTrue(client.getPendingCommands().isEmpty());
+        client.dispose();
+    }
+
+    @Test
+    public void testReconnectDelayDoublesAndResetsOnceConnectionIsSetUp() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        doReturn(mock(ScheduledFuture.class)).when(scheduler).schedule(any(Runnable.class), anyLong(), any());
+        MusicAssistantWebSocketClient backoffClient = new MusicAssistantWebSocketClient(mock(WebSocketClient.class),
+                scheduler);
+        backoffClient.start("ws://localhost:8095/ws");
+
+        backoffClient.onWebSocketError(new IOException("Connection refused"));
+        ArgumentCaptor<Runnable> reconnect = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(reconnect.capture(), eq(5L), eq(TimeUnit.SECONDS));
+
+        reconnect.getValue().run();
+        verify(scheduler).schedule(any(Runnable.class), eq(10L), eq(TimeUnit.SECONDS));
+
+        Session session = mock(Session.class);
+        when(session.isOpen()).thenReturn(true);
+        backoffClient.onWebSocketOpen(session);
+        backoffClient.resetReconnectDelay();
+        backoffClient.onWebSocketClose(1006, "gone");
+        verify(scheduler, times(2)).schedule(any(Runnable.class), eq(5L), eq(TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testReconnectDelayKeepsGrowingWhenSetupFailsAfterConnecting() {
+        ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+        doReturn(mock(ScheduledFuture.class)).when(scheduler).schedule(any(Runnable.class), anyLong(), any());
+        MusicAssistantWebSocketClient backoffClient = new MusicAssistantWebSocketClient(mock(WebSocketClient.class),
+                scheduler);
+        backoffClient.start("ws://localhost:8095/ws");
+        Session session = mock(Session.class);
+        when(session.isOpen()).thenReturn(true);
+
+        backoffClient.onWebSocketOpen(session);
+        backoffClient.reconnect();
+        backoffClient.onWebSocketClose(1000, "");
+        ArgumentCaptor<Runnable> reconnect = ArgumentCaptor.forClass(Runnable.class);
+        verify(scheduler).schedule(reconnect.capture(), eq(5L), eq(TimeUnit.SECONDS));
+
+        // Connecting again does not start the delay over; only a connection that is set up does.
+        reconnect.getValue().run();
+        backoffClient.onWebSocketOpen(session);
+        backoffClient.reconnect();
+        backoffClient.onWebSocketClose(1000, "");
+        verify(scheduler, times(1)).schedule(any(Runnable.class), eq(5L), eq(TimeUnit.SECONDS));
+        verify(scheduler).schedule(any(Runnable.class), eq(20L), eq(TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void testOwnCloseIsNotAConnectionError() {
+        MusicAssistantEventListener listener = mock(MusicAssistantEventListener.class);
+        client.addEventListener(listener);
+        Session session = mock(Session.class);
+        when(session.isOpen()).thenReturn(true);
+        client.onWebSocketOpen(session);
+
+        client.reconnect();
+        // The server answers our close with its own status and no reason.
+        client.onWebSocketClose(1000, "");
+
+        verify(listener, never()).onConnectionError(any());
+    }
+
+    @Test
+    public void testServerCloseIsAConnectionError() {
+        MusicAssistantEventListener listener = mock(MusicAssistantEventListener.class);
+        client.addEventListener(listener);
+        Session session = mock(Session.class);
+        when(session.isOpen()).thenReturn(true);
+        client.onWebSocketOpen(session);
+
+        client.onWebSocketClose(1000, "");
+
+        verify(listener).onConnectionError(any());
+    }
+
+    @Test
+    public void testDisposedClientDoesNotConnectAgain() throws Exception {
+        WebSocketClient wsClient = mock(WebSocketClient.class);
+        MusicAssistantWebSocketClient disposedClient = new MusicAssistantWebSocketClient(wsClient,
+                Executors.newSingleThreadScheduledExecutor());
+
+        disposedClient.dispose();
+        disposedClient.start("ws://localhost:8095/ws");
+
+        verify(wsClient, never()).connect(any(), any(URI.class));
+    }
+
+    @Test
+    public void testSendCommandFailsFutureWhenWriteFails() {
+        Session session = mock(Session.class);
+        when(session.isOpen()).thenReturn(true);
+        doAnswer(invocation -> {
+            Callback callback = invocation.getArgument(1);
+            callback.fail(new IOException("broken pipe"));
+            return null;
+        }).when(session).sendText(anyString(), any());
+        client.onWebSocketOpen(session);
+
+        CompletableFuture<JsonElement> future = client.sendCommand("players/all", null);
+
+        assertTrue(future.isCompletedExceptionally());
+        assertTrue(client.getPendingCommands().isEmpty());
+        client.dispose();
+    }
+
+    @Test
+    public void testSendCommandStaysPendingUntilResult() {
+        Session session = mock(Session.class);
+        when(session.isOpen()).thenReturn(true);
+        client.onWebSocketOpen(session);
+
+        CompletableFuture<JsonElement> future = client.sendCommand("players/all", null);
+
+        verify(session).sendText(argThat(json -> json.contains("\"command\":\"players/all\"")), any());
+        assertFalse(future.isDone());
+        assertEquals(1, client.getPendingCommands().size());
+        client.dispose();
     }
 
     @Test
