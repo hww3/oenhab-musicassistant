@@ -37,4 +37,8 @@ public class ServerInfoMessageDto {
     public int minSupportedSchemaVersion;
 
     public String status = "";
+
+    // The address set in Music Assistant for reaching it.
+    @SerializedName("base_url")
+    public String baseUrl = "";
 }

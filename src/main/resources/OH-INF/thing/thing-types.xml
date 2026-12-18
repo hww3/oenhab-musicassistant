@@ -18,7 +18,7 @@
 			<channel id="apiResponse" typeId="apiResponse"/>
 		</channels>
 
-		<representation-property>hostname</representation-property>
+		<representation-property>serverId</representation-property>
 
 		<config-description>
 			<parameter name="hostname" type="text" required="true">
@@ -82,6 +82,8 @@
 			<channel id="previousTrackArtist" typeId="previousTrackArtist"/>
 			<channel id="previousTrackAlbum" typeId="previousTrackAlbum"/>
 			<channel id="playlist" typeId="mediaPlaylist"/>
+			<channel id="groupLeader" typeId="groupLeader"/>
+			<channel id="groupMembers" typeId="groupMembers"/>
 		</channels>
 
 		<representation-property>playerId</representation-property>
@@ -267,6 +269,23 @@
 		<label>Play Playlist</label>
 		<description>Play a playlist by name (searched against your library) or by URI (e.g. library://playlist/1,
 			spotify://playlist/abc)</description>
+	</channel-type>
+
+	<channel-type id="groupLeader">
+		<item-type>String</item-type>
+		<label>Group Leader</label>
+		<description>Player this player plays along with; the player itself while it plays on its own. Select another
+			player to
+			join it, or this player to leave its group.</description>
+		<autoUpdatePolicy>veto</autoUpdatePolicy>
+	</channel-type>
+
+	<channel-type id="groupMembers" advanced="true">
+		<item-type>String</item-type>
+		<label>Group Members</label>
+		<description>Comma-separated IDs of the players grouped to this player. Send a list of player IDs to set the
+			group.</description>
+		<autoUpdatePolicy>veto</autoUpdatePolicy>
 	</channel-type>
 
 </thing:thing-descriptions>

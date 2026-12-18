@@ -15,11 +15,19 @@ package org.openhab.binding.musicassistant.internal.discovery;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.after;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.openhab.binding.musicassistant.internal.MusicAssistantBindingConstants.*;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.junit.jupiter.api.BeforeEach;
@@ -31,6 +39,7 @@ import org.openhab.core.config.discovery.DiscoveryListener;
 import org.openhab.core.config.discovery.DiscoveryResult;
 import org.openhab.core.config.discovery.DiscoveryService;
 import org.openhab.core.thing.Bridge;
+import org.openhab.core.thing.ThingStatus;
 import org.openhab.core.thing.ThingUID;
 
 /**
@@ -41,37 +50,60 @@ import org.openhab.core.thing.ThingUID;
 @NonNullByDefault
 public class MusicAssistantPlayerDiscoveryServiceTest {
 
+    private static final ThingUID BRIDGE_UID = new ThingUID("musicassistant", "server", "test-bridge");
+
     private MusicAssistantPlayerDiscoveryService service = new MusicAssistantPlayerDiscoveryService();
     private DiscoveryListener listener = mock(DiscoveryListener.class);
+    private MusicAssistantBridgeHandler bridgeHandler = mock(MusicAssistantBridgeHandler.class);
+    private Bridge bridge = mock(Bridge.class);
 
     @BeforeEach
     public void setUp() {
         service = new MusicAssistantPlayerDiscoveryService();
         listener = mock(DiscoveryListener.class);
 
-        MusicAssistantBridgeHandler bridgeHandler = mock(MusicAssistantBridgeHandler.class);
-        Bridge bridge = mock(Bridge.class);
-        when(bridge.getUID()).thenReturn(new ThingUID("musicassistant", "server", "test-bridge"));
+        bridgeHandler = mock(MusicAssistantBridgeHandler.class);
+        bridge = mock(Bridge.class);
+        when(bridge.getUID()).thenReturn(BRIDGE_UID);
         when(bridgeHandler.getThing()).thenReturn(bridge);
 
         service.setThingHandler(bridgeHandler);
         service.addDiscoveryListener(listener);
     }
 
-    @Test
-    public void testAddPlayerDiscoveryCreatesCorrectResult() {
+    private static PlayerDto createPlayer(String playerId) {
         PlayerDto player = new PlayerDto();
-        player.playerId = "test-player-id";
+        player.playerId = playerId;
         player.name = "Test Player";
         player.available = true;
         player.enabled = true;
         player.provider = "squeezelite";
         player.type = "player";
+        return player;
+    }
 
-        service.addPlayerDiscovery(player);
+    private static ThingUID thingUID(String playerId) {
+        return new ThingUID(THING_TYPE_PLAYER, BRIDGE_UID, playerId);
+    }
+
+    // Core hands discovered things to listeners on its scheduler.
+    private void verifyDiscovered() {
+        verify(listener, timeout(1000)).thingDiscovered(any(DiscoveryService.class), any());
+    }
+
+    private void verifyNotDiscoveredAndRemoved(PlayerDto player) {
+        service.updatePlayerDiscovery(player);
+
+        verify(listener).thingRemoved(any(DiscoveryService.class), eq(thingUID(player.playerId)));
+        verify(listener, after(100).never()).thingDiscovered(any(), any());
+    }
+
+    @Test
+    public void testAddPlayerDiscoveryCreatesCorrectResult() {
+        service.updatePlayerDiscovery(createPlayer("test-player-id"));
 
         ArgumentCaptor<DiscoveryResult> captor = ArgumentCaptor.forClass(DiscoveryResult.class);
-        verify(listener).thingDiscovered(any(DiscoveryService.class), captor.capture());
+        verify(listener, timeout(1000)).thingDiscovered(any(DiscoveryService.class), captor.capture());
         DiscoveryResult result = captor.getValue();
         assertNotNull(result);
         assertEquals(THING_TYPE_PLAYER, result.getThingTypeUID());
@@ -80,28 +112,80 @@ public class MusicAssistantPlayerDiscoveryServiceTest {
     }
 
     @Test
-    public void testUnavailablePlayerIsNotDiscovered() {
-        PlayerDto player = new PlayerDto();
-        player.playerId = "unavailable-player";
-        player.name = "Unavailable Player";
+    public void testPlayerThatIsOnlyOfflineStaysInInbox() {
+        PlayerDto player = createPlayer("unavailable-player");
         player.available = false;
-        player.enabled = true;
 
-        service.addPlayerDiscovery(player);
+        service.updatePlayerDiscovery(player);
 
-        verify(listener, never()).thingDiscovered(any(), any());
+        // Removing it would also drop it being ignored.
+        verifyDiscovered();
+        verify(listener, never()).thingRemoved(any(), any());
     }
 
     @Test
     public void testDisabledPlayerIsNotDiscovered() {
-        PlayerDto player = new PlayerDto();
-        player.playerId = "disabled-player";
-        player.name = "Disabled Player";
-        player.available = true;
+        PlayerDto player = createPlayer("disabled-player");
         player.enabled = false;
 
-        service.addPlayerDiscovery(player);
+        verifyNotDiscoveredAndRemoved(player);
+    }
 
-        verify(listener, never()).thingDiscovered(any(), any());
+    @Test
+    public void testHiddenPlayerIsNotDiscovered() {
+        PlayerDto player = createPlayer("hidden-player");
+        player.hideInUi = true;
+
+        verifyNotDiscoveredAndRemoved(player);
+    }
+
+    @Test
+    public void testWebClientPlayerIsNotDiscovered() {
+        PlayerDto player = createPlayer("browser-player");
+        player.isPrivate = true;
+
+        verifyNotDiscoveredAndRemoved(player);
+    }
+
+    @Test
+    public void testDeviceThatPlaysNoAudioIsNotDiscovered() {
+        PlayerDto player = createPlayer("remote");
+        player.type = "controller";
+
+        verifyNotDiscoveredAndRemoved(player);
+    }
+
+    @Test
+    public void testGroupPlayerIsDiscovered() {
+        PlayerDto player = createPlayer("syncgroup_1");
+        player.type = "group";
+
+        service.updatePlayerDiscovery(player);
+
+        verifyDiscovered();
+    }
+
+    @Test
+    public void testScanDropsEntriesOfPlayersNotListedForAWhile() {
+        when(bridge.getStatus()).thenReturn(ThingStatus.ONLINE);
+        when(bridgeHandler.getPlayerRegistry()).thenReturn(Map.of("kept", createPlayer("kept")));
+
+        service.startScan();
+
+        verifyDiscovered();
+        // A server that just started lists its players as their providers load.
+        verify(listener).removeOlderResults(any(DiscoveryService.class),
+                argThat(timestamp -> timestamp.isBefore(Instant.now().minus(Duration.ofMinutes(9)))), any(),
+                eq(BRIDGE_UID));
+    }
+
+    @Test
+    public void testScanDoesNothingWhileBridgeIsOffline() {
+        when(bridge.getStatus()).thenReturn(ThingStatus.OFFLINE);
+        when(bridgeHandler.getPlayerRegistry()).thenReturn(Map.of());
+
+        service.startScan();
+
+        verify(listener, never()).removeOlderResults(any(), any(), any(), any());
     }
 }

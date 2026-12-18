@@ -71,6 +71,8 @@ public class MusicAssistantMDNSDiscoveryParticipantTest {
         assertNotNull(result);
         assertEquals("192.168.1.183", result.getProperties().get("hostname"));
         assertEquals(8095, result.getProperties().get("port"));
+        assertEquals("a1a1d54612a24d46b1f10ac7753a1746", result.getProperties().get(PROPERTY_SERVER_ID));
+        assertEquals(PROPERTY_SERVER_ID, result.getRepresentationProperty());
         assertEquals(THING_TYPE_BRIDGE, result.getThingTypeUID());
     }
 

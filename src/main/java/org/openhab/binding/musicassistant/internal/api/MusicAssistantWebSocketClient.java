@@ -17,6 +17,7 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
@@ -27,12 +28,13 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
+import org.eclipse.jetty.websocket.api.Callback;
 import org.eclipse.jetty.websocket.api.Session;
 import org.eclipse.jetty.websocket.api.StatusCode;
-import org.eclipse.jetty.websocket.api.WebSocketListener;
 import org.eclipse.jetty.websocket.client.WebSocketClient;
 import org.openhab.binding.musicassistant.internal.api.dto.ErrorResultMessageDto;
 import org.openhab.binding.musicassistant.internal.api.dto.EventMessageDto;
@@ -55,11 +57,14 @@ import com.google.gson.ToNumberPolicy;
  * @author William Welliver - Initial contribution
  */
 @NonNullByDefault
-public class MusicAssistantWebSocketClient implements WebSocketListener {
+public class MusicAssistantWebSocketClient implements Session.Listener.AutoDemanding {
 
-    private static final int RECONNECT_INTERVAL_MINUTES = 2;
+    public static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(60);
+    private static final int RECONNECT_MIN_SECONDS = 5;
+    private static final int RECONNECT_MAX_SECONDS = 120;
     private static final int KEEPALIVE_INTERVAL_SECONDS = 25;
     private static final String BINDING_SHUTDOWN_MESSAGE = "Binding shutdown";
+    private static final String RECONNECT_MESSAGE = "Reconnecting";
     // MA responses (e.g. players/all with sync groups) and events can exceed Jetty's default
     // 64 KiB WebSocket text message limit, causing the server to close with code 1009
     // (Message Too Big). Raise the limit the same way the zwavejs binding's reference client does.
@@ -69,7 +74,6 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
     private final WebSocketClient wsClient;
     private final ScheduledExecutorService scheduler;
     private final Gson gson = new GsonBuilder().setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE).create();
-    private final String token;
 
     private final Set<MusicAssistantEventListener> eventListeners = new CopyOnWriteArraySet<>();
     private final ConcurrentHashMap<String, CompletableFuture<JsonElement>> pendingCommands = new ConcurrentHashMap<>();
@@ -88,18 +92,26 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
     private @Nullable ScheduledFuture<?> reconnectFuture;
     private volatile String uri = "";
     private volatile boolean shuttingDown = false;
-    private volatile boolean authenticated = false;
+    private volatile boolean disposed = false;
+    // Set when we close the session, so its close event is not taken for a lost connection.
+    // The server answers our close with its own status and reason, so the reason can't tell.
+    private boolean closedByUs = false;
+    private int reconnectDelaySeconds = RECONNECT_MIN_SECONDS;
 
-    public MusicAssistantWebSocketClient(WebSocketClient wsClient, ScheduledExecutorService scheduler, String token) {
+    public MusicAssistantWebSocketClient(WebSocketClient wsClient, ScheduledExecutorService scheduler) {
         this.wsClient = wsClient;
         this.scheduler = scheduler;
-        this.token = token;
     }
 
     public void start(String uri) {
         logger.debug("Connecting to Music Assistant WebSocket server");
         synchronized (lifecycleLock) {
+            if (disposed) {
+                return;
+            }
             this.uri = uri;
+            shuttingDown = false;
+            reconnectDelaySeconds = RECONNECT_MIN_SECONDS;
             startLocked();
         }
     }
@@ -113,7 +125,6 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
             return;
         }
         try {
-            shuttingDown = false;
             sessionFuture = wsClient.connect(this, new URI(uri));
         } catch (IOException | URISyntaxException e) {
             if (e.getCause() instanceof InterruptedException) {
@@ -130,7 +141,6 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
         logger.debug("Disconnecting from Music Assistant WebSocket server");
         synchronized (lifecycleLock) {
             shuttingDown = true;
-            authenticated = false;
             closeSessionLocked(this.session, StatusCode.NORMAL, BINDING_SHUTDOWN_MESSAGE);
             this.session = null;
 
@@ -140,9 +150,33 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
         }
     }
 
+    /**
+     * Drops the current connection; the client connects again after the reconnect delay.
+     */
+    public void reconnect() {
+        synchronized (lifecycleLock) {
+            Session session = this.session;
+            if (session != null && session.isOpen()) {
+                closeSessionLocked(session, StatusCode.NORMAL, RECONNECT_MESSAGE);
+            } else {
+                scheduleReconnect();
+            }
+        }
+    }
+
+    /**
+     * Starts the reconnect delay over; call once a connection is fully set up.
+     */
+    public void resetReconnectDelay() {
+        synchronized (lifecycleLock) {
+            reconnectDelaySeconds = RECONNECT_MIN_SECONDS;
+        }
+    }
+
     public void dispose() {
         logger.debug("Disposing MusicAssistantWebSocketClient");
 
+        disposed = true;
         stop();
 
         eventListeners.clear();
@@ -173,6 +207,10 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
     }
 
     public CompletableFuture<JsonElement> sendCommand(String command, @Nullable JsonObject args) {
+        return sendCommand(command, args, COMMAND_TIMEOUT);
+    }
+
+    public CompletableFuture<JsonElement> sendCommand(String command, @Nullable JsonObject args, Duration timeout) {
         String messageId = UUID.randomUUID().toString();
         CompletableFuture<JsonElement> future = new CompletableFuture<>();
         pendingCommands.put(messageId, future);
@@ -186,19 +224,25 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
 
         String json = gson.toJson(msg);
         Session session = this.session;
-        try {
-            if (session == null || !session.isOpen()) {
-                pendingCommands.remove(messageId);
-                future.completeExceptionally(new IllegalStateException("Not connected"));
-                return future;
-            }
-            logger.trace("SEND | {}", json);
-            synchronized (sendLock) {
-                session.getRemote().sendString(json);
-            }
-        } catch (IOException e) {
+        if (session == null || !session.isOpen()) {
             pendingCommands.remove(messageId);
-            future.completeExceptionally(e);
+            future.completeExceptionally(new CancellationException("Not connected"));
+            return future;
+        }
+        ScheduledFuture<?> timeoutJob = scheduler.schedule(() -> {
+            if (pendingCommands.remove(messageId) != null) {
+                future.completeExceptionally(
+                        new TimeoutException("No reply to " + command + " within " + timeout.toSeconds() + " s"));
+            }
+        }, timeout.toMillis(), TimeUnit.MILLISECONDS);
+        future.whenComplete((result, error) -> timeoutJob.cancel(false));
+        logger.trace("SEND | {}", json);
+        synchronized (sendLock) {
+            session.sendText(json, Callback.from(() -> {
+            }, cause -> {
+                pendingCommands.remove(messageId);
+                future.completeExceptionally(cause);
+            }));
         }
         return future;
     }
@@ -232,7 +276,7 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
      *
      * @param message the message to send; mutated in place to ensure a {@code message_id} field
      * @return the message id that was sent (either the caller-supplied one or a newly generated one)
-     * @throws IOException if not connected or the underlying send fails
+     * @throws IOException if not connected; a failed write is only logged, as the send is asynchronous
      */
     public String sendRaw(JsonObject message) throws IOException {
         String messageId = ensureMessageId(message);
@@ -244,14 +288,13 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
 
         watchedMessageIds.add(messageId);
         String json = gson.toJson(message);
-        try {
-            logger.trace("SEND | {}", json);
-            synchronized (sendLock) {
-                session.getRemote().sendString(json);
-            }
-        } catch (IOException e) {
-            watchedMessageIds.remove(messageId);
-            throw e;
+        logger.trace("SEND | {}", json);
+        synchronized (sendLock) {
+            session.sendText(json, Callback.from(() -> {
+            }, cause -> {
+                watchedMessageIds.remove(messageId);
+                logger.warn("Failed to send API request {}: {}", messageId, cause.getMessage());
+            }));
         }
         return messageId;
     }
@@ -261,10 +304,16 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
         String closeReason = reason != null ? reason : "";
         logger.debug("Closing WebSocket with status code {}, reason '{}'", statusCode, closeReason);
 
-        notifyConnectionError(new RuntimeException("Connection closed: " + statusCode + " " + closeReason));
+        boolean ownClose;
+        synchronized (lifecycleLock) {
+            ownClose = closedByUs || shuttingDown;
+            closedByUs = false;
+        }
+        if (!ownClose) {
+            notifyConnectionError(new RuntimeException("Connection closed: " + statusCode + " " + closeReason));
+        }
 
         synchronized (lifecycleLock) {
-            authenticated = false;
             stopKeepAliveLocked();
             this.session = null;
             stopSessionFutureLocked();
@@ -272,7 +321,7 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
             watchedMessageIds.clear();
         }
 
-        if (statusCode == StatusCode.NORMAL && BINDING_SHUTDOWN_MESSAGE.equals(closeReason)) {
+        if (shuttingDown) {
             logger.debug("Music Assistant WebSocket server connection closed normally");
             return;
         }
@@ -280,7 +329,7 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
     }
 
     @Override
-    public void onWebSocketConnect(@NonNullByDefault({}) Session session) {
+    public void onWebSocketOpen(@NonNullByDefault({}) Session session) {
         synchronized (lifecycleLock) {
             if (shuttingDown) {
                 logger.debug("WebSocket connected but client is shutting down, closing session");
@@ -289,20 +338,17 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
                 return;
             }
 
-            logger.debug("onWebSocketConnect('{}')", session);
+            logger.debug("onWebSocketOpen('{}')", session);
             this.session = session;
-            authenticated = false;
+            closedByUs = false;
 
-            session.getPolicy().setMaxTextMessageSize(MAX_MESSAGE_SIZE);
-            session.getPolicy().setInputBufferSize(MAX_MESSAGE_SIZE);
+            session.setMaxTextMessageSize(MAX_MESSAGE_SIZE);
+            session.setInputBufferSize(MAX_MESSAGE_SIZE);
 
             keepAliveFuture = scheduler.scheduleWithFixedDelay(() -> {
-                try {
-                    ByteBuffer payload = ByteBuffer.wrap("Ping".getBytes(StandardCharsets.UTF_8));
-                    session.getRemote().sendPing(payload);
-                } catch (IOException e) {
-                    logger.warn("Problem sending periodic Ping: {}", e.getMessage());
-                }
+                ByteBuffer payload = ByteBuffer.wrap("Ping".getBytes(StandardCharsets.UTF_8));
+                session.sendPing(payload, Callback.from(() -> {
+                }, cause -> logger.warn("Problem sending periodic Ping: {}", cause.getMessage())));
             }, KEEPALIVE_INTERVAL_SECONDS, KEEPALIVE_INTERVAL_SECONDS, TimeUnit.SECONDS);
 
             stopReconnectJobLocked();
@@ -316,7 +362,6 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
         logger.debug("Error during websocket communication: {}", localThrowable.getMessage());
 
         synchronized (lifecycleLock) {
-            authenticated = false;
             if (this.session != null) {
                 stopKeepAliveLocked();
                 closeSessionLocked(this.session, StatusCode.SERVER_ERROR, "Error: " + localThrowable.getMessage());
@@ -333,8 +378,9 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
     }
 
     @Override
-    public void onWebSocketBinary(@NonNullByDefault({}) byte[] payload, int offset, int len) {
-        logger.debug("Ignoring unsupported binary websocket message (offset={}, len={})", offset, len);
+    public void onWebSocketBinary(@NonNullByDefault({}) ByteBuffer payload, @NonNullByDefault({}) Callback callback) {
+        logger.debug("Ignoring unsupported binary websocket message ({} bytes)", payload.remaining());
+        callback.succeed();
     }
 
     @Override
@@ -419,8 +465,9 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
                 error.details);
         CompletableFuture<JsonElement> future = pendingCommands.remove(error.messageId);
         if (future != null) {
-            String details = error.details != null ? error.details : "no details";
-            future.completeExceptionally(new RuntimeException("MA error " + error.errorCode + ": " + details));
+            String details = error.details;
+            future.completeExceptionally(
+                    new MusicAssistantCommandException(error.errorCode, details != null ? details : "no details"));
         }
     }
 
@@ -447,9 +494,10 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
 
     private void closeSessionLocked(@Nullable Session session, int statusCode, String reason) {
         if (session != null) {
+            closedByUs = true;
             stopKeepAliveLocked();
             try {
-                session.close(statusCode, reason);
+                session.close(statusCode, reason, Callback.NOOP);
             } catch (Exception e) {
                 logger.warn("Error while closing websocket session: {}", e.getMessage());
             }
@@ -461,7 +509,7 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
     private void stopReconnectJobLocked() {
         ScheduledFuture<?> reconnectFuture = this.reconnectFuture;
         if (reconnectFuture != null) {
-            reconnectFuture.cancel(true);
+            reconnectFuture.cancel(false);
             this.reconnectFuture = null;
         }
     }
@@ -498,17 +546,26 @@ public class MusicAssistantWebSocketClient implements WebSocketListener {
                 return;
             }
 
-            ScheduledFuture<?> reconnectFuture = this.reconnectFuture;
-            if (reconnectFuture != null) {
+            if (this.reconnectFuture != null) {
                 return;
             }
 
-            logger.info("Scheduling reconnect to Music Assistant server every {} minutes", RECONNECT_INTERVAL_MINUTES);
-            this.reconnectFuture = scheduler.scheduleWithFixedDelay(() -> {
-                synchronized (lifecycleLock) {
-                    startLocked();
-                }
-            }, RECONNECT_INTERVAL_MINUTES, RECONNECT_INTERVAL_MINUTES, TimeUnit.MINUTES);
+            int delay = reconnectDelaySeconds;
+            reconnectDelaySeconds = Math.min(delay * 2, RECONNECT_MAX_SECONDS);
+            logger.debug("Reconnecting to Music Assistant server in {} s", delay);
+            this.reconnectFuture = scheduler.schedule(this::reconnectNow, delay, TimeUnit.SECONDS);
+        }
+    }
+
+    private void reconnectNow() {
+        synchronized (lifecycleLock) {
+            reconnectFuture = null;
+            startLocked();
+            // Try again later in case this attempt never reports back.
+            Session session = this.session;
+            if (session == null || !session.isOpen()) {
+                scheduleReconnect();
+            }
         }
     }
 

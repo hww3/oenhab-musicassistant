@@ -17,6 +17,8 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
+import java.time.Duration;
+
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.openhab.binding.musicassistant.internal.config.MusicAssistantBridgeConfiguration;
 import org.openhab.binding.musicassistant.internal.handler.MusicAssistantBridgeHandler;
@@ -65,16 +67,22 @@ public class MusicAssistantBridgeHandlerMock extends MusicAssistantBridgeHandler
         return handler;
     }
 
+    public Duration removalDelay = Duration.ZERO;
+
     public MusicAssistantBridgeHandlerMock(Bridge bridge, WebSocketFactory wsFactory) {
         super(bridge, wsFactory, null);
+    }
+
+    @Override
+    protected Duration playerRemovalDelay() {
+        return removalDelay;
     }
 
     @Override
     public void initialize() {
         var config = getConfigAs(MusicAssistantBridgeConfiguration.class);
         if (!config.isValid()) {
-            updateStatus(ThingStatus.OFFLINE, ThingStatusDetail.CONFIGURATION_ERROR,
-                    "@text/offline.conf-error.missing-config");
+            updateStatus(ThingStatusDetail.CONFIGURATION_ERROR, "@text/offline.conf-error.missing-config");
             return;
         }
         updateStatus(ThingStatus.UNKNOWN);

@@ -78,6 +78,7 @@ public class MusicAssistantMDNSDiscoveryParticipant implements MDNSDiscoveryPart
         logger.debug("Discovered Music Assistant server: {} at {}:{}", service.getName(), hostname, port);
 
         return DiscoveryResultBuilder.create(thingUID).withProperty("hostname", hostname).withProperty("port", port)
-                .withRepresentationProperty("hostname").withLabel("Music Assistant (" + hostname + ")").build();
+                .withProperty(PROPERTY_SERVER_ID, service.getName()).withRepresentationProperty(PROPERTY_SERVER_ID)
+                .withLabel("Music Assistant (" + hostname + ")").build();
     }
 }

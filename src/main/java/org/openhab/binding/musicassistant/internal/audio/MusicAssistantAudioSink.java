@@ -14,8 +14,11 @@ package org.openhab.binding.musicassistant.internal.audio;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 
 import org.eclipse.jdt.annotation.NonNullByDefault;
 import org.eclipse.jdt.annotation.Nullable;
@@ -36,7 +39,6 @@ import org.osgi.service.component.annotations.ServiceScope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 
 /**
@@ -53,9 +55,15 @@ public class MusicAssistantAudioSink extends AudioSinkSync implements ThingHandl
 
     private static final Set<AudioFormat> SUPPORTED_AUDIO_FORMATS = Set.of(AudioFormat.MP3, AudioFormat.WAV);
     private static final Set<Class<? extends AudioStream>> SUPPORTED_AUDIO_STREAMS = Set.of(AudioStream.class);
+    // MA caps an announcement at 300 s plus a 30 s chime, and answers once playback ends.
+    private static final Duration ANNOUNCEMENT_TIMEOUT = Duration.ofSeconds(360);
+    // MA plays a player's announcements one at a time, so a stream may wait for one already playing.
+    static final int STREAM_TIMEOUT_SECONDS = (int) ANNOUNCEMENT_TIMEOUT.toSeconds();
 
     private @Nullable MusicAssistantPlayerHandler handler;
-    private @Nullable PercentType volume;
+    private volatile @Nullable PercentType volume;
+    // Once an announcement played, core sets the volume back to what getVolume() returned.
+    private volatile @Nullable PercentType reportedVolume;
 
     @Override
     protected void processSynchronously(@Nullable AudioStream audioStream)
@@ -87,7 +95,7 @@ public class MusicAssistantAudioSink extends AudioSinkSync implements ThingHandl
                 // Serve via openHAB HTTP server, pass resulting URL to MA
                 StreamServed streamServed;
                 try {
-                    streamServed = localHandler.getAudioHTTPServer().serve(audioStream, 10, true);
+                    streamServed = localHandler.getAudioHTTPServer().serve(audioStream, STREAM_TIMEOUT_SECONDS, true);
                 } catch (IOException e) {
                     tryClose(audioStream);
                     throw new UnsupportedAudioStreamException(
@@ -110,12 +118,24 @@ public class MusicAssistantAudioSink extends AudioSinkSync implements ThingHandl
             args.addProperty("volume_level", announcementVolume.intValue());
         }
         args.addProperty("pre_announce", bridge.getBridgeConfiguration().preAnnounce);
-        bridge.sendCommand("players/cmd/play_announcement", args).exceptionally(err -> {
-            logger.warn("Announcement command failed for player {}: {}", localHandler.getPlayerId(), err.getMessage());
-            return JsonNull.INSTANCE;
-        });
         // Reset announcement volume — next call without setVolume() uses MA's default
         this.volume = null;
+
+        // Wait for playback to end so queued announcements don't cut each other off.
+        try {
+            bridge.sendCommand("players/cmd/play_announcement", args, ANNOUNCEMENT_TIMEOUT).get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof TimeoutException) {
+                logger.debug("Announcement on player {} did not finish within {} s", localHandler.getPlayerId(),
+                        ANNOUNCEMENT_TIMEOUT.toSeconds());
+            } else {
+                logger.warn("Announcement command failed for player {}: {}", localHandler.getPlayerId(),
+                        cause != null ? cause.getMessage() : e.getMessage());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void tryClose(@Nullable InputStream is) {
@@ -158,20 +178,18 @@ public class MusicAssistantAudioSink extends AudioSinkSync implements ThingHandl
     @Override
     public PercentType getVolume() throws IOException {
         MusicAssistantPlayerHandler h = handler;
-        if (h != null) {
-            PercentType vol = h.getPlayerVolume();
-            if (vol != null) {
-                return vol;
-            }
-        }
-        return PercentType.ZERO;
+        PercentType vol = h != null ? h.getPlayerVolume() : null;
+        PercentType reported = vol != null ? vol : PercentType.ZERO;
+        reportedVolume = reported;
+        return reported;
     }
 
     @Override
     public void setVolume(final PercentType volume) throws IOException {
         // Store locally — never send a volume command to the player.
         // MA auto-restores volume after the announcement; we don't need to.
-        this.volume = volume;
+        // Core only sets a volume that differs from the reported one, except when it sets it back.
+        this.volume = volume.equals(reportedVolume) ? null : volume;
     }
 
     @Override
